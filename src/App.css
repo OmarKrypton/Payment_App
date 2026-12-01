@@ -4452,3 +4452,61 @@ mark.de-hl {
   .settings-nav { flex-direction: row; overflow-x: auto; }
   .settings-nav button { width: auto; white-space: nowrap; }
 }
+
+/* ── Motion: tab views, dialogs and popovers ── */
+.tab-view {
+  display: flex; flex-direction: column; gap: 12px; flex: 1;
+  animation: tab-view-in 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes tab-view-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Conditionally mounted dialogs animate in. The always-mounted History
+   Browser is handled separately so its inline visibility is not overridden. */
+.modal-overlay:not(.history-browser-overlay) {
+  animation: overlay-in 0.16s ease-out both;
+}
+@keyframes overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.modal {
+  animation: modal-pop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes modal-pop {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.history-browser-overlay {
+  transform: translateY(8px) scale(0.995);
+  transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.history-browser-overlay.is-open { transform: none; }
+.history-browser-overlay.is-open .modal {
+  animation: modal-pop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.fsel-menu, .cal-pop {
+  transform-origin: top left;
+  animation: popover-in 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes popover-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Validation results opened from the Invoice Pool must sit above the pool. */
+.eta-result-overlay { z-index: 500; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-view,
+  .modal-overlay:not(.history-browser-overlay),
+  .modal,
+  .fsel-menu,
+  .cal-pop { animation: none !important; }
+  .history-browser-overlay,
+  .history-browser-overlay.is-open { transform: none; transition: none; }
+}

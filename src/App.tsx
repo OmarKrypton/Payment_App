@@ -4211,6 +4211,7 @@ function App() {
       historyOverlayRef.current.style.visibility = 'visible';
       historyOverlayRef.current.style.opacity = '1';
       historyOverlayRef.current.style.pointerEvents = 'auto';
+      historyOverlayRef.current.classList.add('is-open');
     }
     if (historyTab === "trash") {
       void loadTrashList(historySearch);
@@ -4254,6 +4255,7 @@ function App() {
       historyOverlayRef.current.style.visibility = 'hidden';
       historyOverlayRef.current.style.opacity = '0';
       historyOverlayRef.current.style.pointerEvents = 'none';
+      historyOverlayRef.current.classList.remove('is-open');
     }
   };
 
@@ -7523,6 +7525,7 @@ function App() {
         </div>
       </aside>
       <main className="content" ref={contentRef}>
+        <div className="tab-view" key={tab}>
         {tab === "bank" ? (
           <>
             <div className="bank-jump">
@@ -7577,6 +7580,7 @@ function App() {
         ) : (
           DailyEntriesTab()
         )}
+        </div>
       </main>
 
       {paidDialog && (
@@ -7648,7 +7652,7 @@ function App() {
         </div>
       )}
 
-      <div ref={historyOverlayRef} className="modal-overlay history-overlay" style={{ visibility: 'hidden', opacity: 0, pointerEvents: 'none' }} onClick={hideHistoryModal}>
+      <div ref={historyOverlayRef} className="modal-overlay history-overlay history-browser-overlay" style={{ visibility: 'hidden', opacity: 0, pointerEvents: 'none' }} onClick={hideHistoryModal}>
         <div className="modal history-modal" onClick={e => e.stopPropagation()}>
           <div className="modal-header">
             <h3>{t("历史记录", "History Browser")} <span className="history-count">{historyTab === "trash" ? trashList.length : historyList.length} {t("份", "docs")}</span></h3>
@@ -7945,7 +7949,7 @@ function App() {
       )}
 
       {showEtaResult && etaResult && etaResult.length > 0 && (
-        <div className="modal-overlay history-overlay" style={{position:'fixed'}} onClick={() => setShowEtaResult(false)}>
+        <div className="modal-overlay history-overlay eta-result-overlay" style={{position:'fixed'}} onClick={() => setShowEtaResult(false)}>
           <div className="modal history-modal eta-result-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>{t("ETA XML 验证结果", "ETA XML Validation Result")} <span className="history-count">{etaResult.length} {t("发票", "invoices")}</span></h3>
