@@ -81,6 +81,8 @@ interface FormData {
   final_decision: string; conditional_reason: string; reject_reason: string; auditor: string; audited_at: string;
   /** Saved-document payment status. Lives in the snapshot JSON (no DB column). */
   paid: boolean; paid_at: string; paid_by: string;
+  /** Bank's own reference from the statement that confirmed the payment. */
+  bank_ref: string;
   vat_manual: boolean; wht_manual: boolean; oth_manual: boolean; soc_manual: boolean;
   wht_manual_amount: boolean;
   invoices: InvoiceData[];
@@ -127,7 +129,7 @@ const EMPTY_FORM: FormData = {
   check_sad: false, check_import_invoice: false, check_bill_lading: false, check_packing_list: false, check_cert_origin: false, check_nafeza: false, check_form_4_6: false,
   checklist: {},
   final_decision: "", conditional_reason: "", reject_reason: "", auditor: "", audited_at: "",
-  paid: false, paid_at: "", paid_by: "",
+  paid: false, paid_at: "", paid_by: "", bank_ref: "",
   vat_manual: false, wht_manual: false, oth_manual: false, soc_manual: false, wht_manual_amount: false,
   invoices: [],
   vat_rows: [{ amount: "0.00", rate: "0%" }],
@@ -157,7 +159,7 @@ const DEFAULT_FORM: FormData = {
   check_sad: false, check_import_invoice: false, check_bill_lading: false, check_packing_list: false, check_cert_origin: false, check_nafeza: false, check_form_4_6: false,
   checklist: {},
   final_decision: "", conditional_reason: "", reject_reason: "", auditor: "", audited_at: "",
-  paid: false, paid_at: "", paid_by: "",
+  paid: false, paid_at: "", paid_by: "", bank_ref: "",
   vat_manual: false, wht_manual: false, oth_manual: false, soc_manual: false, wht_manual_amount: false,
   invoices: [],
   vat_rows: [{ amount: "0.00", rate: "0%" }],
@@ -1200,6 +1202,11 @@ function App() {
   const [historyExportPaid, setHistoryExportPaid] = useState<"all" | "paid" | "unpaid">("all");
   const [historyExportProgress, setHistoryExportProgress] = useState<number | null>(null);
   const [historyExportStatus, setHistoryExportStatus] = useState("");
+  const [showBankPayments, setShowBankPayments] = useState(false);
+  const [bankScanRows, setBankScanRows] = useState<any[]>([]);
+  const [bankScanCounts, setBankScanCounts] = useState({ matched: 0, skipped: 0 });
+  const [bankScanSelection, setBankScanSelection] = useState<string[]>([]);
+  const [bankPaymentsBusy, setBankPaymentsBusy] = useState(false);
   const [authUser, setAuthUser] = useState<string | null>(null); // email of logged-in user
   const [authUserId, setAuthUserId] = useState<string | null>(null); // uuid for ownership checks
   const [synced, setSynced] = useState(false);
@@ -7153,9 +7160,10 @@ function App() {
         current_paid: number;
         final_decision: string;
         paid: boolean;
+        bank_ref: string;
       }[] = [];
       const seen = new Set<string>();
-      const candidates: { label: string; dataJson: string; seriesNo: string; entries: any[]; finalDecision: string; isPaid: boolean }[] = [];
+      const candidates: { label: string; dataJson: string; seriesNo: string; entries: any[]; finalDecision: string; isPaid: boolean; bankRef: string }[] = [];
       const addCandidate = (label: string, dataJson: string, createdAt?: string) => {
         if (createdAt) {
           const c = new Date(createdAt);
@@ -7201,6 +7209,7 @@ function App() {
           seriesNo: serial,
           finalDecision,
           isPaid,
+          bankRef: String(parsed.bank_ref || ""),
           entries: [
             { label: t("卖方税号", "Seller TAX ID"), value: dedupeTaxIds(taxSet).join(", ") },
             { label: t("公司名称", "Company"), value: Array.from(coSet).join(", ") },
@@ -7267,6 +7276,7 @@ function App() {
           current_paid: paid,
           final_decision: cand.finalDecision,
           paid: cand.isPaid,
+          bank_ref: cand.bankRef,
         });
         done += 1;
         setHistoryExportProgress(Math.round((done / candidates.length) * 100));
@@ -7298,6 +7308,96 @@ function App() {
       setHistoryExportProgress(null);
       setHistoryExportStatus("");
       showAlert(`${t("导出失败", "Export failed")}: ${e.message || e}`);
+    }
+  };
+
+  const bankRowKey = (r: any) => `${r.sheet}|${r.row}`;
+
+  const scanBankPayments = async () => {
+    setBankPaymentsBusy(true);
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "Excel", extensions: ["xlsx", "xlsm"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const docs = historyList.map((h: HistoryEntry) => {
+        let parsed: any = {};
+        try { parsed = JSON.parse(h.data_json || "{}"); } catch {}
+        return {
+          id: String(h.id),
+          label: String(h.label || ""),
+          serial: String(parsed.doc_serial || h.label || ""),
+          amount: Math.abs(Number(parsed.val_10A) || 0),
+          doc_type: String(parsed.doc_type || "bank"),
+          remote: !!h.remote,
+        };
+      });
+      const result = await invoke<{ rows: any[]; matched: number; skipped: number }>(
+        "scan_bank_statement", { path: picked, docs }
+      );
+      setBankScanRows(result.rows || []);
+      setBankScanCounts({ matched: result.matched || 0, skipped: result.skipped || 0 });
+      setBankScanSelection((result.rows || []).filter((r: any) => r.status === "matched").map(bankRowKey));
+      setShowBankPayments(true);
+    } catch (e: any) {
+      showAlert(`${t("读取银行流水失败", "Could not read the bank statement")}: ${e.message || e}`);
+    } finally {
+      setBankPaymentsBusy(false);
+    }
+  };
+
+  const applyBankPayments = async () => {
+    const selected = bankScanRows.filter((r: any) =>
+      r.status === "matched" && bankScanSelection.includes(bankRowKey(r))
+    );
+    if (!selected.length) {
+      showAlert(t("请先选择至少一条匹配记录", "Select at least one matched row first"));
+      return;
+    }
+    setBankPaymentsBusy(true);
+    let applied = 0;
+    let failed = 0;
+    try {
+      for (const row of selected) {
+        const entry = historyList.find((h: HistoryEntry) =>
+          String(h.id) === String(row.doc_id) && !!h.remote === !!row.doc_remote
+        );
+        if (!entry) { failed += 1; continue; }
+        try {
+          let parsed: any = {};
+          try { parsed = JSON.parse(entry.data_json || "{}"); } catch {}
+          const rawDate = String(row.value_date || "").trim();
+          const iso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+            ? `${rawDate}T00:00:00`
+            : rawDate;
+          const patched = {
+            ...parsed,
+            paid: true,
+            paid_at: iso,
+            paid_by: "Bank Statement",
+            bank_ref: String(row.bank_ref || ""),
+          };
+          const dataJson = JSON.stringify(patched);
+          if (entry.remote && authUser) {
+            await updateSnapshotRemote(entry.id, entry.label, entry.notes || "", dataJson);
+          } else {
+            await invoke("update_history_data", { id: entry.id, dataJson });
+          }
+          setHistoryList((prev) => prev.map((h: HistoryEntry) =>
+            h === entry ? { ...h, data_json: dataJson, paid: true, paid_at: iso, paid_by: "Bank Statement" } : h
+          ));
+          applied += 1;
+        } catch { failed += 1; }
+      }
+      try { await loadSavedDocsIndex(); } catch {}
+      invalidateView("history");
+      showAlert(`${t("已更新付款状态", "Payment status updated")}: ${applied}${failed ? ` · ${t("失败", "failed")}: ${failed}` : ""}`);
+      setShowBankPayments(false);
+      setBankScanRows([]);
+      setBankScanSelection([]);
+    } finally {
+      setBankPaymentsBusy(false);
     }
   };
 
@@ -7700,9 +7800,14 @@ function App() {
             <h3>{t("历史记录", "History Browser")} <span className="history-count">{historyTab === "trash" ? trashList.length : historyList.length} {t("份", "docs")}</span></h3>
             <div style={{display:'flex',gap:8,alignItems:'center'}}>
               {historyTab === "history" && (
-                <button className="hc-btn pri" onClick={() => setShowHistoryExport(true)} title={t("导出历史记录清单", "Export history registry")}>
-                  <IconExport size={13} /> {t("导出清单", "Export Registry")}
-                </button>
+                <>
+                  <button className="hc-btn pri" onClick={() => setShowHistoryExport(true)} title={t("导出历史记录清单", "Export history registry")}>
+                    <IconExport size={13} /> {t("导出清单", "Export Registry")}
+                  </button>
+                  <button className="hc-btn" disabled={bankPaymentsBusy} onClick={scanBankPayments} title={t("从银行流水标记已付款文档", "Mark paid documents from a bank statement")}>
+                    <IconUpload size={13} /> {bankPaymentsBusy ? t("读取中…", "Reading…") : t("银行付款", "Bank Payments")}
+                  </button>
+                </>
               )}
               <button className="modal-close" onClick={hideHistoryModal}>✕</button>
             </div>
@@ -8098,6 +8203,64 @@ function App() {
                 );
                 });
               })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showBankPayments && (
+        <div className="modal-overlay history-overlay bank-payments-overlay" style={{position:'fixed'}} onClick={() => setShowBankPayments(false)}>
+          <div className="modal history-modal bank-payments-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t("银行付款匹配", "Bank Payment Matches")}</h3>
+              <button className="modal-close" onClick={() => setShowBankPayments(false)}>✕</button>
+            </div>
+            <div className="bank-payments-body">
+              <p className="history-export-note">
+                {t("仅序列号与借方金额同时匹配时才标记为已付款。银行参考将写入文档，用于已付款清单导出。", "Documents are marked paid only when both serial and debit amount match. The bank reference is saved for the paid register export.")}
+              </p>
+              <div className="bank-payments-summary">
+                <span>{t("匹配", "Matched")}: {bankScanCounts.matched}</span>
+                <span>{t("跳过", "Skipped")}: {bankScanCounts.skipped}</span>
+              </div>
+              <div className="bank-payments-list">
+                {bankScanRows.length === 0 && <div className="history-empty">{t("未找到可审核的付款行", "No payment rows to review")}</div>}
+                {bankScanRows.map((r: any) => {
+                  const key = bankRowKey(r);
+                  const selected = bankScanSelection.includes(key);
+                  return (
+                    <div key={key} className={`bank-pay-row ${r.status}`}>
+                      {r.status === "matched" ? (
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={() => setBankScanSelection(prev =>
+                            prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
+                          )}
+                        />
+                      ) : <span className="bank-pay-skip-dot" />}
+                      <div className="bank-pay-main">
+                        <b>{r.doc_label || r.customer_ref}</b>
+                        <small>{r.sheet} · {t("行", "Row")} {r.row} · {r.account}</small>
+                      </div>
+                      <div className="bank-pay-meta">
+                        <span>{r.value_date || "—"}</span>
+                        <span>{fmt(r.amount)}</span>
+                        <span>{t("银行参考", "Bank ref")}: {r.bank_ref || "—"}</span>
+                        <span className="bank-pay-reason">{r.reason}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="history-export-actions">
+              <button className="hc-btn pri" disabled={!bankScanSelection.length || bankPaymentsBusy} onClick={applyBankPayments}>
+                {bankPaymentsBusy ? t("处理中…", "Applying…") : t("应用匹配", "Apply Matches")}
+              </button>
+              <button className="hc-btn" disabled={bankPaymentsBusy} onClick={() => setShowBankPayments(false)}>
+                {t("取消", "Cancel")}
+              </button>
             </div>
           </div>
         </div>

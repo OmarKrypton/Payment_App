@@ -1,6 +1,6 @@
 [package]
 name = "vouchify"
-version = "0.3.225"
+version = "0.3.226"
 description = "Vouchify — Voucher & Settlement Calculation App"
 authors = ["you"]
 edition = "2021"
@@ -24,5 +24,6 @@ rust_xlsxwriter = "0.82"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 quick-xml = "0.37"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

@@ -1,3 +1,4 @@
+mod bank_payments;
 mod calc;
 mod config;
 mod entries;
@@ -177,6 +178,11 @@ fn export_validation_report(results: Vec<eta_xml::ValidationResult>, file_path: 
 #[tauri::command]
 fn export_history_registry(rows: Vec<HistoryExportRow>, file_path: String, only_paid_layout: bool) -> Result<(), String> {
     excel::export_history_registry(&rows, &file_path, only_paid_layout)
+}
+
+#[tauri::command]
+fn scan_bank_statement(path: String, docs: Vec<bank_payments::BankPayDoc>) -> Result<bank_payments::BankScanResult, String> {
+    bank_payments::scan_bank_statement(&path, &docs)
 }
 
 #[tauri::command]
@@ -740,6 +746,7 @@ pub fn run() {
             export_excel,
             export_validation_report,
             export_history_registry,
+            scan_bank_statement,
             validate_eta_xml,
             import_to_pool,
             list_invoice_pool,
@@ -818,6 +825,7 @@ mod export_tests {
                 current_paid: 0.0,
                 final_decision: "approve".into(),
                 paid: true,
+                bank_ref: "TT NSC60IQL8   N".into(),
             },
             excel::HistoryExportRow {
                 serial: "DOC-2".into(),
@@ -829,6 +837,7 @@ mod export_tests {
                 current_paid: 0.0,
                 final_decision: "conditional".into(),
                 paid: false,
+                bank_ref: String::new(),
             },
         ];
         excel::export_history_registry(&history, "/tmp/opencode/history_registry_test.xlsx", false)

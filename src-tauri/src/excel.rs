@@ -21,6 +21,8 @@ pub struct HistoryExportRow {
     pub current_paid: f64,
     pub final_decision: String,
     pub paid: bool,
+    #[serde(default)]
+    pub bank_ref: String,
 }
 
 pub fn export_excel(data: &FormData, computed: &CalcResult, path: &str) -> Result<(), String> {
@@ -912,8 +914,8 @@ pub fn export_history_registry(
         // Compact register for paid documents. The layout is fixed:
         //   B2 = "Date",  C2:E2 merged = export date in DD/MM/YYYY
         //   B3 = "N", C3 = "S.N.", D3 = "Type", E3 = "Bank ref."
-        // Row 4 onward carries the numbered documents. "Bank ref." is left
-        // blank until bank-sheet references are implemented in the app.
+        // Row 4 onward carries the numbered documents. "Bank ref." comes from
+        // the bank statement row that confirmed the payment.
         let sheet = workbook.add_worksheet();
         sheet.set_name("Paid Documents").map_err(|e| e.to_string())?;
         sheet.set_column_width(0, 3).map_err(|e| e.to_string())?;
@@ -959,7 +961,7 @@ pub fn export_history_registry(
             sheet.write_with_format(r, 1, (i + 1) as u32, &center_fmt).map_err(|e| e.to_string())?;
             sheet.write_with_format(r, 2, row.serial.as_str(), &text_fmt).map_err(|e| e.to_string())?;
             sheet.write_with_format(r, 3, if row.doc_type == "import" { "Import" } else { "Bank" }, &center_fmt).map_err(|e| e.to_string())?;
-            sheet.write_with_format(r, 4, "", &center_fmt).map_err(|e| e.to_string())?;
+            sheet.write_with_format(r, 4, row.bank_ref.as_str(), &text_fmt).map_err(|e| e.to_string())?;
         }
     } else {
         let title_fmt = Format::new()

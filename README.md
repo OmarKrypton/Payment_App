@@ -78,11 +78,12 @@ Every save is a snapshot. The browser lets you:
 - **Duplicate-serial protection**: you can’t save two documents under the same serial number.
 - **Recently deleted (Trash)**: deletions are reversible — restore or permanently purge a snapshot, with a short Undo window after moving it there.
 - **Export Registry** button with date-range and decision / document-type / payment filters.
+- **Bank Payments**: import the bank statement XLSX to review debit rows matched to saved bank documents. A row is only marked paid when both the serial (normalised for the bank’s underscore/dash-free format, including D01 vs D01M) and the debit amount match. The bank’s own reference is stored on the document.
 - Admin delete requests and full audit info (owner, auditor, remainder-of links).
 
 ### 7. Exports
 - **Settlement workbook** (Excel) with the EGP/USD layout, merged “Grand Total − Temp Labour” rows and the document currency.
-- **History registry export** from the History Browser, filtered by date range, decision, document type and payment status. Choosing **Paid** produces a dedicated “Paid Documents” register (Date, N, S.N., Type, Bank ref.).
+- **History registry export** from the History Browser, filtered by date range, decision, document type and payment status. Choosing **Paid** produces a dedicated “Paid Documents” register (Date, N, S.N., Type, Bank ref.) whose Bank ref. column comes from the matched bank statement row.
 - **Validation report export**.
 
 ### 8. Accounts & sync

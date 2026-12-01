@@ -4661,7 +4661,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vouchify"
-version = "0.3.225"
+version = "0.3.226"
 dependencies = [
  "chrono",
  "quick-xml 0.37.5",
@@ -4677,6 +4677,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-updater",
+ "zip 2.4.2",
 ]
 
 [[package]]

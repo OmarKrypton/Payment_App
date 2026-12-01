@@ -119,6 +119,9 @@ pub struct FormData {
     pub paid_at: String,
     #[serde(default)]
     pub paid_by: String,
+    /// Bank's own reference from the statement that confirmed this payment.
+    #[serde(default)]
+    pub bank_ref: String,
     pub audit_notes: String,
     pub vat_manual: bool,
     pub wht_manual: bool,
@@ -209,6 +212,7 @@ impl Default for FormData {
             paid: false,
             paid_at: String::new(),
             paid_by: String::new(),
+            bank_ref: String::new(),
             audit_notes: String::new(),
             vat_manual: false,
             wht_manual: false,
