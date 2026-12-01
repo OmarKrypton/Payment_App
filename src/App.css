@@ -732,6 +732,47 @@ body {
   width: auto;
 }
 
+/* Compact glass dropdowns for bank/import rate fields. The menu is portalled
+   to document.body so tables with horizontal scrolling cannot clip it. */
+.compact-select { position: relative; min-width: 0; }
+.compact-select .fsel-btn {
+  position: relative; display: flex; align-items: center; gap: 6px;
+  width: 100%; box-sizing: border-box; padding: 5px 7px; border-radius: 7px;
+  font-family: inherit; font-size: 11px; font-weight: 600; cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.85); background: rgba(255, 255, 255, 0.62);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9); color: var(--text-secondary);
+  transition: transform 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+.compact-select .fsel-btn:hover:not(:disabled),
+.compact-select .fsel-btn.open {
+  transform: translateY(-1px); border-color: rgba(199, 210, 254, 0.95);
+  color: var(--text-primary); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 12px rgba(15, 23, 42, 0.10);
+}
+.compact-select .fsel-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.compact-select .fsel-btn .val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.compact-select .fsel-btn .chev { flex: none; width: 11px; height: 11px; color: var(--text-muted); transition: transform 0.18s ease; }
+.compact-select .fsel-btn.open .chev { transform: rotate(180deg); }
+.rate-row .compact-select { width: auto; min-width: 76px; }
+.settlement-audit .sa-rate-select .fsel-btn { height: 24px; padding: 3px 5px; font-size: 10px; }
+.fsel-menu-portal {
+  z-index: 600; width: max-content; min-width: 90px; max-width: min(320px, 80vw);
+  max-height: 260px; overflow-y: auto; overflow-x: hidden; padding: 5px; border-radius: 12px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.82));
+  -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+.fsel-menu-portal .fsel-opt { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; font-size: 11.5px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
+.fsel-menu-portal .fsel-opt:hover { background: rgba(59, 130, 246, 0.10); color: var(--text-primary); }
+.fsel-menu-portal .fsel-opt.sel { color: var(--accent); font-weight: 700; background: rgba(59, 130, 246, 0.12); }
+.fsel-menu-portal .fsel-opt .lbl { flex: 1; min-width: 0; }
+.fsel-menu-portal .fsel-opt .check { flex: none; margin-left: auto; color: var(--accent); }
+.fsel-menu-portal .fsel-empty { padding: 8px 9px; font-size: 11.5px; color: var(--text-muted); }
+.prov-row .compact-select.prov-sel,
+.settlement-audit .compact-select.sa-rate-select {
+  padding: 0; border: 0; background: transparent; box-shadow: none; height: auto;
+}
+
 .rate-total {
   font-family: var(--font-mono);
   font-size: 12px;

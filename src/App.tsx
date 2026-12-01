@@ -681,7 +681,7 @@ function Input({ label, sub, value, onChange, width, confidence, numeric, maxDec
 // control with a chevron pinned to the right (it never shifts with the selected
 // text) and a glass popover menu instead of the native select list. Optionally
 // searchable (used for the long seller list).
-function GlassSelect({ value, options, onChange, allLabel, searchable, searchPlaceholder, className }: {
+function GlassSelect({ value, options, onChange, allLabel, searchable, searchPlaceholder, className, portal, disabled }: {
   value: string;
   options: { value: string; label: string }[];
   onChange: (v: string) => void;
@@ -689,19 +689,40 @@ function GlassSelect({ value, options, onChange, allLabel, searchable, searchPla
   searchable?: boolean;
   searchPlaceholder?: string;
   className?: string;
+  /** Render the menu on document.body so it is never clipped by a scroll container. */
+  portal?: boolean;
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
+  const [menuPos, setMenuPos] = useState({ top: 0, left: 0, minWidth: 0 });
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const place = useCallback(() => {
+    if (!ref.current) return;
+    const r = ref.current.getBoundingClientRect();
+    setMenuPos({ top: r.bottom + 6, left: r.left, minWidth: r.width });
+  }, []);
   useEffect(() => {
     if (!open) return;
-    const onDoc = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (ref.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
     document.addEventListener("mousedown", onDoc);
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onKey); };
   }, [open]);
+  useEffect(() => {
+    if (!open || !portal) return;
+    place();
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", place);
+    return () => { window.removeEventListener("scroll", place, true); window.removeEventListener("resize", place); };
+  }, [open, portal, place]);
   useEffect(() => {
     if (open && searchable) {
       setQ("");
@@ -714,37 +735,65 @@ function GlassSelect({ value, options, onChange, allLabel, searchable, searchPla
   const ql = q.trim().toLowerCase();
   const opts = ql ? options.filter(o => o.label.toLowerCase().includes(ql) || o.value.toLowerCase().includes(ql)) : options;
   const showAll = !!allLabel && (!ql || allLabel.toLowerCase().includes(ql));
+  const menu = (
+    <div
+      className={`fsel-menu${portal ? " fsel-menu-portal" : ""}`}
+      ref={menuRef}
+      style={portal ? { position: "fixed", top: menuPos.top, left: menuPos.left, minWidth: menuPos.minWidth } : undefined}
+    >
+      {searchable && (
+        <input
+          ref={searchRef}
+          className="fsel-search"
+          placeholder={searchPlaceholder || ""}
+          value={q}
+          onChange={e => setQ(e.target.value)}
+        />
+      )}
+      {showAll && (
+        <div className={`fsel-opt${value === "all" ? " sel" : ""}`} onClick={() => pick("all")}>
+          <span className="lbl">{allLabel}</span>{value === "all" && <span className="check">✓</span>}
+        </div>
+      )}
+      {opts.map(o => (
+        <div key={o.value} className={`fsel-opt${value === o.value ? " sel" : ""}`} onClick={() => pick(o.value)}>
+          <span className="lbl">{o.label}</span>{value === o.value && <span className="check">✓</span>}
+        </div>
+      ))}
+      {opts.length === 0 && !showAll && <div className="fsel-empty">—</div>}
+    </div>
+  );
   return (
     <div className={`fsel${className ? " " + className : ""}`} ref={ref}>
-      <button type="button" className={`fsel-btn${open ? " open" : ""}`} onClick={() => setOpen(o => !o)}>
+      <button type="button" disabled={disabled} className={`fsel-btn${open ? " open" : ""}`} onClick={() => setOpen(o => !o)}>
         <span className="val">{current}</span>
         <svg className="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9" /></svg>
       </button>
-      {open && (
-        <div className="fsel-menu">
-          {searchable && (
-            <input
-              ref={searchRef}
-              className="fsel-search"
-              placeholder={searchPlaceholder || ""}
-              value={q}
-              onChange={e => setQ(e.target.value)}
-            />
-          )}
-          {showAll && (
-            <div className={`fsel-opt${value === "all" ? " sel" : ""}`} onClick={() => pick("all")}>
-              <span className="lbl">{allLabel}</span>{value === "all" && <span className="check">✓</span>}
-            </div>
-          )}
-          {opts.map(o => (
-            <div key={o.value} className={`fsel-opt${value === o.value ? " sel" : ""}`} onClick={() => pick(o.value)}>
-              <span className="lbl">{o.label}</span>{value === o.value && <span className="check">✓</span>}
-            </div>
-          ))}
-          {opts.length === 0 && !showAll && <div className="fsel-empty">—</div>}
-        </div>
-      )}
+      {open && (portal ? createPortal(menu, document.body) : menu)}
     </div>
+  );
+}
+
+// Compact glass dropdown for percentage/rate fields. Uses a portalled menu so
+// it is not clipped by the provider table's horizontal scroll container.
+function RateSelect({ value, options, onChange, className, disabled }: {
+  value: string;
+  options: string[];
+  onChange: (v: string) => void;
+  className?: string;
+  disabled?: boolean;
+}) {
+  const list = options.length ? options : ["0%"];
+  const v = list.includes(value) ? value : list[0];
+  return (
+    <GlassSelect
+      value={v}
+      options={list.map(o => ({ value: o, label: o }))}
+      onChange={onChange}
+      className={`compact-select${className ? " " + className : ""}`}
+      portal
+      disabled={disabled}
+    />
   );
 }
 
@@ -1586,9 +1635,7 @@ function App() {
       {rows.map((r, i) => (
         <div key={i} className="rate-row">
           <NumericInput className="field-input small" value={r.amount} onChange={v => updateNested(parent, i, "amount", v)} />
-          <select className="field-select small" value={r.rate} onChange={e => updateNested(parent, i, "rate", e.target.value)}>
-            {rates.map(o => <option key={o} value={o}>{o}</option>)}
-          </select>
+          <RateSelect value={r.rate} options={rates} onChange={v => updateNested(parent, i, "rate", v)} className="rate-row-select" />
           {rows.length > 1 && <button className="btn-danger" onClick={() => delRow(parent, i)}>✕</button>}
         </div>
       ))}
@@ -2394,14 +2441,13 @@ function App() {
     const othRates = ["0%", "0.15%", "0.3%", "0.45%", "0.6%"];
 
     const rateSelect = (key: any, value: string, rates: string[], disabled = false) => (
-      <select
-        className="field-select small sa-rate-select"
-        value={rates.includes(value) ? value : rates[0]}
-        onChange={(e) => updateField(key, e.target.value)}
+      <RateSelect
+        value={value}
+        options={rates}
+        onChange={(v) => updateField(key, v)}
+        className="sa-rate-select"
         disabled={disabled}
-      >
-        {rates.map((r) => <option key={r} value={r}>{r}</option>)}
-      </select>
+      />
     );
 
     const effectiveRate = (amount: number, tax: number) =>
@@ -3377,12 +3423,8 @@ function App() {
                     <div style={{textAlign:'center'}}>
                       <input type="checkbox" className="prov-chk" checked={e.free_wht} onChange={() => updImportEntry(i, "free_wht", !e.free_wht)} />
                     </div>
-                    <select className="prov-sel" value={e.vat_rate} onChange={ev => updImportEntry(i, "vat_rate", ev.target.value)}>
-                      {["0%","5%","9%","10%","14%"].map(o => <option key={o} value={o}>{o}</option>)}
-                    </select>
-                    <select className="prov-sel" value={e.wht_rate} onChange={ev => updImportEntry(i, "wht_rate", ev.target.value)}>
-                      {["0%","1%","3%","5%","10%"].map(o => <option key={o} value={o}>{o}</option>)}
-                    </select>
+                    <RateSelect value={e.vat_rate} options={["0%","5%","9%","10%","14%"]} onChange={v => updImportEntry(i, "vat_rate", v)} className="prov-sel" />
+                    <RateSelect value={e.wht_rate} options={["0%","1%","3%","5%","10%"]} onChange={v => updImportEntry(i, "wht_rate", v)} className="prov-sel" />
                     <div style={{textAlign:'center'}}>
                       <input type="checkbox" className="prov-chk" checked={e.temp_labour} onChange={() => updImportEntry(i, "temp_labour", !e.temp_labour)} />
                     </div>
