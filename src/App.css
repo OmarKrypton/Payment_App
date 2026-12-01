@@ -3176,6 +3176,8 @@ body {
 .bank-payments-modal { width: min(680px, 94vw); display: flex; flex-direction: column; overflow: hidden; }
 .bank-payments-body { display: flex; flex-direction: column; gap: 10px; padding: 4px 18px 14px; min-height: 0; }
 .bank-payments-summary { display: flex; gap: 18px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.bank-payments-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 2px 18px 16px; }
+.bank-payments-actions .hc-btn { height: 32px; display: inline-flex; align-items: center; justify-content: center; }
 .bank-payments-list { flex: 1 1 auto; min-height: 0; max-height: 55vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
 .bank-pay-row { display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px; border-radius: 10px; border: 1px solid rgba(255,255,255,.85); background: rgba(255,255,255,.55); }
 .bank-pay-row.skipped { opacity: .65; }

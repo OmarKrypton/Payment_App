@@ -111,7 +111,13 @@ fn account_package(account: &str) -> Option<String> {
         .filter(|p| !p.is_empty())
         .collect();
     let start = if parts.first().copied() == Some("ADT") { 1 } else { 0 };
-    parts.get(start).map(|p| p.to_lowercase())
+    let pkg = parts.get(start).map(|p| p.to_lowercase())?;
+    // The HSBC main sheet names its account "ADT MAIN ACCOUNT"; app documents
+    // in that package are serialised as ADT00-..., so treat them as adt00.
+    if pkg == "main" {
+        return Some("adt00".to_string());
+    }
+    Some(pkg)
 }
 
 fn looks_like_doc_ref(customer_ref: &str, document_no: &str) -> bool {
@@ -349,6 +355,31 @@ mod tests {
         assert_eq!(bank_serial("ADT_D02M_F-202610-02-008").as_deref(), Some("d02mf20261002008"));
         assert_eq!(package_of("ADT_D01M_MEP-202610-02-009").as_deref(), Some("d01m"));
         assert_eq!(account_package("ADT D01M").as_deref(), Some("d01m"));
+        // The main HSBC sheet names its account "ADT MAIN ACCOUNT"; its docs
+        // use the ADT00 package.
+        assert_eq!(account_package("ADT MAIN ACCOUNT").as_deref(), Some("adt00"));
+        assert_eq!(package_of("ADT00-202610-02-023").as_deref(), Some("adt00"));
+        assert_eq!(bank_serial("ADT00-202609-02-112").as_deref(), Some("adt0020260902112"));
+    }
+
+    #[test]
+    fn main_account_rows_match_adt00_documents() {
+        let path = format!(
+            "{}/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let docs = vec![BankPayDoc {
+            id: "main".into(), label: "ADT00-202609-02-112".into(),
+            serial: "ADT00-202609-02-112".into(), amount: 9_310_787.1,
+            doc_type: "bank".into(), remote: false,
+        }];
+        if let Ok(result) = scan_bank_statement(&path, &docs) {
+            assert!(
+                result.rows.iter().any(|r| r.doc_id == "main" && r.status == "matched"),
+                "ADT MAIN ACCOUNT row should match ADT00 document: {:#?}",
+                result.rows.iter().filter(|r| r.sheet == "Bank HSBC Egypt 900").take(30).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

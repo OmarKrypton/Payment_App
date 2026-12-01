@@ -211,6 +211,12 @@ function formatNumberInput(raw: string, maxDecimals = 2): string {
 
 // Parse a value (which may contain thousand-separator commas) as a number.
 const toNum = (s: string): number => parseFloat(String(s).replace(/,/g, "")) || 0;
+// Values coming from saved documents are sometimes formatted with trailing
+// junk (e.g. "516632.27     1"). Take the first numeric token only.
+const toAbsAmount = (v: any): number => {
+  const m = String(v ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  return m ? Math.abs(Number(m[0])) : 0;
+};
 
 // Local calendar date for <input type="date"> defaults. Using toISOString()
 // here can move the date one day back in non-UTC timezones.
@@ -7328,7 +7334,7 @@ function App() {
           id: String(h.id),
           label: String(h.label || ""),
           serial: String(parsed.doc_serial || h.label || ""),
-          amount: Math.abs(Number(parsed.val_10A) || 0),
+          amount: toAbsAmount(parsed.val_10A),
           doc_type: String(parsed.doc_type || "bank"),
           remote: !!h.remote,
         };
@@ -8254,7 +8260,7 @@ function App() {
                 })}
               </div>
             </div>
-            <div className="history-export-actions">
+            <div className="bank-payments-actions">
               <button className="hc-btn pri" disabled={!bankScanSelection.length || bankPaymentsBusy} onClick={applyBankPayments}>
                 {bankPaymentsBusy ? t("处理中…", "Applying…") : t("应用匹配", "Apply Matches")}
               </button>
