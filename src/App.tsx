@@ -2630,7 +2630,7 @@ function App() {
         <div className="sa-kpis">
           <div><span>{t("本期结算", "Current settlement")}</span><b>{fmtDoc(computed.c_1B)}</b><small>{t("含税结算", "Settlement incl. VAT")}: {fmtDoc(computed.c_1G)}</small></div>
           <div><span>VAT</span><b>{fmtDoc(computed.c_1E)}</b></div>
-          <div><span>WHT</span><b>{fmtDoc(computed.c_6C)}</b><small>{t("结算 − WHT", "Settlement − WHT")}: {fmtDoc(computed.c_1B - computed.c_6C)}</small></div>
+          <div><span>WHT</span><b>{fmtDoc(computed.c_6C)}</b><small>{t("结算 − WHT", "Settlement − WHT")}: {fmtDoc(computed.c_1B - computed.c_6B)}</small></div>
           <div><span>{t("本期应付", "Current payable")}</span><b>{fmtDoc(computed.c_9A)}</b></div>
         </div>
         <div className="sa-table">
