@@ -75,6 +75,9 @@ pub struct FormData {
     /// Currency the bank document's computed values are expressed in (EGP/USD).
     #[serde(default = "default_doc_currency")]
     pub doc_currency: String,
+    /// EGP per USD rate used when a USD document is settled in EGP.
+    #[serde(default)]
+    pub payment_exchange_rate: String,
     #[serde(default)]
     pub remainder_of: String,
     #[serde(default)]
@@ -191,6 +194,7 @@ impl Default for FormData {
             seller_tax_ids: vec![],
             doc_type: "bank".into(),
             doc_currency: "EGP".into(),
+            payment_exchange_rate: String::new(),
             remainder_of: String::new(),
             checklist: std::collections::HashMap::new(),
             check_cover: false,

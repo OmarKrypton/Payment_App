@@ -25,6 +25,9 @@ pub struct BankPayDoc {
     /// Currency the saved document's amounts are expressed in (EGP/USD).
     #[serde(default)]
     pub doc_currency: String,
+    /// EGP per USD rate recorded on the document (0 = not recorded).
+    #[serde(default)]
+    pub fx_rate: f64,
     #[serde(default)]
     pub remote: bool,
 }
@@ -42,6 +45,23 @@ fn implied_fx_rate(doc_amount: f64, bank_amount: f64) -> Option<f64> {
     let rate = bank_amount / doc_amount;
     if (FX_MIN_RATE..=FX_MAX_RATE).contains(&rate) {
         Some(rate)
+    } else {
+        None
+    }
+}
+
+/// Tolerance for an explicitly recorded rate. A user may enter 50.65 while the
+/// bank applied 50.6486; 0.5% covers that rounding without accepting a 10x error.
+const FX_RATE_TOLERANCE: f64 = 0.005;
+
+fn explicit_fx_amount(doc_amount: f64, fx_rate: f64, bank_amount: f64) -> Option<f64> {
+    if doc_amount <= 0.005 || fx_rate <= 0.0 {
+        return None;
+    }
+    let expected = doc_amount * fx_rate;
+    let tolerance = 1.0_f64.max(expected * FX_RATE_TOLERANCE);
+    if (expected - bank_amount).abs() <= tolerance {
+        Some(expected)
     } else {
         None
     }
@@ -341,6 +361,7 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
             let dno = norm(&document_no);
             let acct_pkg = account_package(&account);
             let mut exact: Option<&BankPayDoc> = None;
+            let mut explicit: Option<(&BankPayDoc, f64, f64)> = None;
             let mut fx: Option<(&BankPayDoc, f64)> = None;
             for doc in docs {
                 if doc.doc_type == "import" || doc.amount <= 0.005 { continue; }
@@ -352,6 +373,16 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
                     exact = Some(doc);
                     break;
                 }
+                // A rate entered on the document is deterministic: when it is
+                // present it must explain the debit, so do not fall back to the
+                // loose 45–60 auto-detection band.
+                if doc.doc_currency.trim().eq_ignore_ascii_case("USD") && doc.fx_rate > 0.0 {
+                    if let Some(expected) = explicit_fx_amount(doc.amount, doc.fx_rate, amount) {
+                        explicit = Some((doc, doc.fx_rate, expected));
+                        break;
+                    }
+                    continue;
+                }
                 if fx.is_none() {
                     if let Some(rate) = implied_fx_rate(doc.amount, amount) {
                         fx = Some((doc, rate));
@@ -360,6 +391,20 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
             }
             let best = exact
                 .map(|d| (d, "Serial and debit amount match".to_string()))
+                .or_else(|| explicit.map(|(d, rate, expected)| {
+                    let cur = if d.doc_currency.trim().is_empty() {
+                        "doc".to_string()
+                    } else {
+                        d.doc_currency.trim().to_uppercase()
+                    };
+                    (
+                        d,
+                        format!(
+                            "Serial matched; document exchange rate {:.4} EGP/USD ({} {:.2} = EGP {:.2})",
+                            rate, cur, d.amount, expected
+                        ),
+                    )
+                }))
                 .or_else(|| fx.map(|(d, rate)| {
                     let cur = if d.doc_currency.trim().is_empty() {
                         "doc".to_string()
@@ -442,7 +487,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "d02m".into(), label: "ADT_D02M-202610-02-010".into(),
             serial: "ADT_D02M-202610-02-010".into(), amount: 50_692.56,
-            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), fx_rate: 0.0, remote: false,
         }];
         if let Ok(result) = scan_bank_statement(&path, &docs) {
             let row = result.rows.iter()
@@ -463,7 +508,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "main".into(), label: "ADT00-202609-02-112".into(),
             serial: "ADT00-202609-02-112".into(), amount: 9_310_787.1,
-            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), fx_rate: 0.0, remote: false,
         }];
         if let Ok(result) = scan_bank_statement(&path, &docs) {
             assert!(
@@ -479,7 +524,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "1".into(), label: "ADT_D01_MEP-202610-02-005".into(),
             serial: "ADT_D01_MEP-202610-02-005".into(), amount: 2_700_200.0,
-            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), fx_rate: 0.0, remote: false,
         }];
         let result = scan_bank_statement(
             "/home/omar/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx", &docs,
@@ -508,7 +553,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "usd".into(), label: "ADT00-202611-02-043".into(),
             serial: "ADT00-202611-02-043".into(), amount: 134_341.51,
-            doc_type: "bank".into(), doc_currency: "USD".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "USD".into(), fx_rate: 0.0, remote: false,
         }];
         if let Ok(result) = scan_bank_statement(&path, &docs) {
             let row = result.rows.iter().find(|r| r.doc_id == "usd")
@@ -524,12 +569,12 @@ mod tests {
             BankPayDoc {
                 id: "1".into(), label: "ADT_D01_MEP-202610-02-005".into(),
                 serial: "ADT_D01_MEP-202610-02-005".into(), amount: 2_700_200.0,
-                doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
+                doc_type: "bank".into(), doc_currency: "EGP".into(), fx_rate: 0.0, remote: false,
             },
             BankPayDoc {
                 id: "2".into(), label: "ADT_D01M_MEP-202610-02-009".into(),
                 serial: "ADT_D01M_MEP-202610-02-009".into(), amount: 4_460_089.86,
-                doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
+                doc_type: "bank".into(), doc_currency: "EGP".into(), fx_rate: 0.0, remote: false,
             },
         ];
         let path = format!(
@@ -544,6 +589,40 @@ mod tests {
             let d2 = result.rows.iter().find(|r| r.doc_id == "2");
             assert!(d1.is_some(), "D01 row should match: {:#?}", result.rows);
             assert!(d2.is_some(), "D01M row should match: {:#?}", result.rows);
+        }
+    }
+
+    #[test]
+    fn explicit_rate_must_explain_the_bank_amount() {
+        // 134,341.51 USD at 50.65 = 6,804,397.47; the bank applied its own
+        // slightly more precise rate, so a small rounding difference is fine.
+        assert!(explicit_fx_amount(134_341.51, 50.65, 6_804_209.40).is_some());
+        // A rate that is off by an order of magnitude must not match.
+        assert!(explicit_fx_amount(111_076.14, 50.65, 1_110_706.14).is_none());
+        assert!(explicit_fx_amount(0.0, 50.65, 100.0).is_none());
+        assert!(explicit_fx_amount(100.0, 0.0, 5_000.0).is_none());
+    }
+
+    #[test]
+    fn usd_document_uses_recorded_exchange_rate() {
+        let path = format!(
+            "{}/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let docs = vec![BankPayDoc {
+            id: "usd-rate".into(), label: "ADT00-202611-02-043".into(),
+            serial: "ADT00-202611-02-043".into(), amount: 134_341.51,
+            doc_type: "bank".into(), doc_currency: "USD".into(), fx_rate: 50.65, remote: false,
+        }];
+        if let Ok(result) = scan_bank_statement(&path, &docs) {
+            let row = result.rows.iter().find(|r| r.doc_id == "usd-rate")
+                .expect("recorded rate should match the EGP bank debit");
+            assert_eq!(row.status, "matched");
+            assert!(
+                row.reason.contains("document exchange rate"),
+                "reason was {}",
+                row.reason
+            );
         }
     }
 }

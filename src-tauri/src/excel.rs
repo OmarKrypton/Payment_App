@@ -94,7 +94,11 @@ pub fn export_excel(data: &FormData, computed: &CalcResult, path: &str) -> Resul
 
         sheet1.merge_range(0, 0, 0, 2, "Vouchify - Payment Voucher Settlement", &title_fmt)
             .map_err(|e| e.to_string())?;
-        sheet1.write_with_format(1, 1, format!("Doc: {}  |  Currency: {}  |  Buyer TAX ID: {}  |  Seller TAX IDs: {}", data.doc_serial, doc_currency(data), data.buyer_tax_id, data.seller_tax_ids.join(", ")), &info_fmt)
+        let fx_info = match data.payment_exchange_rate.trim() {
+            "" => String::new(),
+            rate => format!("  |  FX: {rate} EGP/USD"),
+        };
+        sheet1.write_with_format(1, 1, format!("Doc: {}  |  Currency: {}  |  Buyer TAX ID: {}  |  Seller TAX IDs: {}{}", data.doc_serial, doc_currency(data), data.buyer_tax_id, data.seller_tax_ids.join(", "), fx_info), &info_fmt)
             .map_err(|e| e.to_string())?;
 
         let sections: Vec<(String, String, &str)> = vec![
@@ -222,13 +226,19 @@ pub fn export_excel(data: &FormData, computed: &CalcResult, path: &str) -> Resul
         .map_err(|e| e.to_string())?;
     r += 1;
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let doc_items: Vec<(&str, String)> = vec![
+    let mut doc_items: Vec<(&str, String)> = vec![
         ("Document Serial Number", data.doc_serial.clone()),
         ("Date", today_str),
         ("Doc Type", if is_import { "Import".into() } else { "Bank".into() }),
         ("Document Currency", doc_currency(data)),
         ("Buyer TAX ID", data.buyer_tax_id.clone()),
     ];
+    if !data.payment_exchange_rate.trim().is_empty() {
+        doc_items.push((
+            "Payment Exchange Rate (EGP/USD)",
+            data.payment_exchange_rate.trim().to_string(),
+        ));
+    }
     for (label, val) in &doc_items {
         sheet2
             .write_with_format(r, 0, *label, &bold_fmt)

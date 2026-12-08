@@ -73,6 +73,8 @@ interface FormData {
   val_7A: string; val_10A: string; val_11A: string; val_11B: string;
   doc_serial: string; buyer_tax_id: string; seller_tax_id: string; seller_tax_ids: string[];
   doc_currency: string; // document currency the computed fields are expressed in (EGP/USD)
+  /** EGP per USD rate used when a USD document is paid in EGP (blank = auto-detect). */
+  payment_exchange_rate: string;
   remainder_of: string; // serial of the document that carries this invoice's deductions (split settlement)
   draft_no: number | null;
   check_cover: boolean; check_invoices: boolean; check_company_name: boolean; check_wht_cert: boolean; audit_notes: string;
@@ -124,7 +126,7 @@ const EMPTY_FORM: FormData = {
   soc_rate: "0%", val_12A: "0.00",
   val_7A: "0.00", val_10A: "0.00", val_11A: "0.00", val_11B: "0.00",
   doc_serial: "", buyer_tax_id: "", seller_tax_id: "", seller_tax_ids: [], remainder_of: "",
-  doc_currency: "EGP",
+  doc_currency: "EGP", payment_exchange_rate: "",
   draft_no: null, check_cover: false, check_invoices: false, check_company_name: false, check_wht_cert: false, audit_notes: "",
   check_sad: false, check_import_invoice: false, check_bill_lading: false, check_packing_list: false, check_cert_origin: false, check_nafeza: false, check_form_4_6: false,
   checklist: {},
@@ -154,7 +156,7 @@ const DEFAULT_FORM: FormData = {
   soc_rate: "0%", val_12A: "0.00",
   val_7A: "0.00", val_10A: "0.00", val_11A: "0.00", val_11B: "0.00",
   doc_serial: "", buyer_tax_id: "", seller_tax_id: "", seller_tax_ids: [], remainder_of: "",
-  doc_currency: "EGP",
+  doc_currency: "EGP", payment_exchange_rate: "",
   draft_no: null, check_cover: false, check_invoices: false, check_company_name: false, check_wht_cert: false, audit_notes: "",
   check_sad: false, check_import_invoice: false, check_bill_lading: false, check_packing_list: false, check_cert_origin: false, check_nafeza: false, check_form_4_6: false,
   checklist: {},
@@ -2235,6 +2237,17 @@ function App() {
             </div>
             <div className="field-sub">{t("所有计算字段以该币种表示；发票按其自身 ETA 汇率换算后对比。", "Computed fields are in this currency; invoices are converted at their own ETA rate for comparison.")}</div>
           </div>
+          {String(data.doc_currency || "EGP").toUpperCase() === "USD" && (
+            <div className="field">
+              <label className="field-label">{t("付款汇率（EGP/USD）", "Payment Exchange Rate (EGP/USD)")}</label>
+              <FastInput
+                value={data.payment_exchange_rate || ""}
+                onChange={v => updateField("payment_exchange_rate", v)}
+                placeholder="e.g. 50.65"
+              />
+              <div className="field-sub">{t("用于将美元金额换算为银行实际支付的埃镑金额；留空则自动识别 45–60 的汇率。", "Used to convert the USD amount to the EGP actually paid by the bank; leave blank to auto-detect a rate between 45 and 60.")}</div>
+            </div>
+          )}
           <div className="field">
             <label className="field-label">{t("剩余部分", "Remainder")}</label>
             {isRemainder ? (
@@ -4714,6 +4727,7 @@ function App() {
       if (parsed.paid !== true) parsed.paid = false;
       if (!parsed.paid_at) parsed.paid_at = "";
       if (!parsed.paid_by) parsed.paid_by = "";
+      if (parsed.payment_exchange_rate === undefined) parsed.payment_exchange_rate = "";
       formRef.current = parsed;
       savedJsonRef.current = JSON.stringify(parsed);
       setDocStatus("saved");
@@ -7337,6 +7351,7 @@ function App() {
           amount: toAbsAmount(parsed.val_10A),
           doc_type: String(parsed.doc_type || "bank"),
           doc_currency: String(parsed.doc_currency || "EGP"),
+          fx_rate: toAbsAmount(parsed.payment_exchange_rate),
           remote: !!h.remote,
         };
       });
@@ -8224,7 +8239,7 @@ function App() {
             </div>
             <div className="bank-payments-body">
               <p className="history-export-note">
-                {t("仅序列号与借方金额同时匹配时才标记为已付款。若金额差为合理的 EGP/USD 汇率（45–60），会显示为外汇匹配；请复核后应用。银行参考将写入文档，用于已付款清单导出。", "Documents are marked paid when serial and debit amount match. A difference consistent with an EGP/USD rate of 45–60 is shown as an FX match for review. The bank reference is saved for the paid register export.")}
+                {t("仅序列号与借方金额同时匹配时才标记为已付款。美元文档若填写了付款汇率，会按该汇率核对；否则按 45–60 的合理 EGP/USD 区间识别。请复核后应用。银行参考将写入文档，用于已付款清单导出。", "Documents are marked paid when serial and debit amount match. A USD document with a recorded payment rate is checked at that rate; otherwise a difference consistent with an EGP/USD rate of 45–60 is shown as an FX match for review. The bank reference is saved for the paid register export.")}
               </p>
               <div className="bank-payments-summary">
                 <span>{t("匹配", "Matched")}: {bankScanCounts.matched}</span>

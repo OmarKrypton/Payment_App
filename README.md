@@ -78,7 +78,7 @@ Every save is a snapshot. The browser lets you:
 - **Duplicate-serial protection**: you can’t save two documents under the same serial number.
 - **Recently deleted (Trash)**: deletions are reversible — restore or permanently purge a snapshot, with a short Undo window after moving it there.
 - **Export Registry** button with date-range and decision / document-type / payment filters.
-- **Bank Payments**: import the bank statement XLSX to review debit rows matched to saved bank documents. A row is only marked paid when the serial (normalised for the bank’s underscore/dash-free format, including D01 vs D01M) matches and either the debit amount matches or the difference is consistent with an EGP/USD conversion (implied rate 45–60, shown as an FX match for review). The bank’s own reference is stored on the document.
+- **Bank Payments**: import the bank statement XLSX to review debit rows matched to saved bank documents. A row is only marked paid when the serial (normalised for the bank’s underscore/dash-free format, including D01 vs D01M) matches and either the debit amount matches or the difference is consistent with an EGP/USD conversion (implied rate 45–60, shown as an FX match for review). USD documents can also record the payment exchange rate; when present that rate is used instead of auto-detection and is included in the bank exports. The bank’s own reference is stored on the document.
 - Admin delete requests and full audit info (owner, auditor, remainder-of links).
 
 ### 7. Exports
