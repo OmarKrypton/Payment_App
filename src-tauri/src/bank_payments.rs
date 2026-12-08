@@ -104,6 +104,23 @@ fn bank_serial(serial: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether a bank row points at a saved document.
+///
+/// The bank's "Document No." column is authoritative when present: a customer
+/// reference alone can be ambiguous, because `D02M20261002010` is used both by
+/// the D02/MEP package and by the D02M package. Only fall back to the customer
+/// reference when the statement left Document No. empty.
+fn serial_matches(cref: &str, dno: &str, serial: &str) -> bool {
+    let Some(token) = bank_serial(serial) else { return false; };
+    if !dno.is_empty() {
+        let serial_norm = norm(serial);
+        let dno_base = dno.strip_prefix("adt").unwrap_or(dno);
+        let serial_base = serial_norm.strip_prefix("adt").unwrap_or(&serial_norm);
+        return dno_base == serial_base;
+    }
+    cref == token || cref == format!("adt{token}")
+}
+
 fn account_package(account: &str) -> Option<String> {
     let upper = account.trim().to_uppercase();
     let parts: Vec<&str> = upper
@@ -305,11 +322,7 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
             let mut best: Option<(&BankPayDoc, String)> = None;
             for doc in docs {
                 if doc.doc_type == "import" || doc.amount <= 0.005 { continue; }
-                let Some(token) = bank_serial(&doc.serial) else { continue; };
-                let serial_hit = cref == token
-                    || cref == format!("adt{token}")
-                    || (!dno.is_empty() && (dno == norm(&doc.serial) || dno == format!("adt{token}")));
-                if !serial_hit { continue; }
+                if !serial_matches(&cref, &dno, &doc.serial) { continue; }
                 if let (Some(a), Some(p)) = (acct_pkg.as_ref(), package_of(&doc.serial)) {
                     if a != &p { continue; }
                 }
@@ -320,8 +333,7 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
                 Some((d, why)) => (d.id.clone(), d.remote, d.label.clone(), d.serial.clone(), "matched".to_string(), why),
                 None => {
                     let serial_only = docs.iter().any(|d| {
-                        if d.doc_type == "import" { return false; }
-                        bank_serial(&d.serial).map(|t| cref == t || cref == format!("adt{t}")).unwrap_or(false)
+                        d.doc_type != "import" && serial_matches(&cref, &dno, &d.serial)
                     });
                     let why = if serial_only {
                         "Serial matched but debit amount did not".to_string()
@@ -360,6 +372,41 @@ mod tests {
         assert_eq!(account_package("ADT MAIN ACCOUNT").as_deref(), Some("adt00"));
         assert_eq!(package_of("ADT00-202610-02-023").as_deref(), Some("adt00"));
         assert_eq!(bank_serial("ADT00-202609-02-112").as_deref(), Some("adt0020260902112"));
+    }
+
+    #[test]
+    fn document_no_wins_over_an_ambiguous_customer_reference() {
+        // The D02 sheet row for D02/MEP uses customer ref D02M20261002010,
+        // while the D02M sheet uses the same customer ref for a different
+        // document. Document No. must decide which doc the row belongs to.
+        let cref = "d02m20261002010";
+        assert!(serial_matches(cref, "adtd02mep20261002010", "ADT_D02_MEP-202610-02-010"));
+        assert!(!serial_matches(cref, "adtd02mep20261002010", "ADT_D02M-202610-02-010"));
+        // The reverse collision must not happen either.
+        assert!(!serial_matches(cref, "adtd02m20261002010", "ADT_D02_MEP-202610-02-010"));
+        // Without Document No. the customer reference still needs to work.
+        assert!(serial_matches(cref, "", "ADT_D02M-202610-02-010"));
+    }
+
+    #[test]
+    fn d02_sheet_row_with_d02mep_document_no_is_not_matched_to_d02m_doc() {
+        let path = format!(
+            "{}/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let docs = vec![BankPayDoc {
+            id: "d02m".into(), label: "ADT_D02M-202610-02-010".into(),
+            serial: "ADT_D02M-202610-02-010".into(), amount: 50_692.56,
+            doc_type: "bank".into(), remote: false,
+        }];
+        if let Ok(result) = scan_bank_statement(&path, &docs) {
+            let row = result.rows.iter()
+                .find(|r| r.sheet == "BANK D02-904" && r.row == 48)
+                .expect("D02 row 48 should be scanned");
+            assert_eq!(row.document_no, "ADT_D02_MEP-202610-02-010");
+            assert_eq!(row.status, "skipped");
+            assert_eq!(row.reason, "No saved document with this serial and debit amount");
+        }
     }
 
     #[test]
