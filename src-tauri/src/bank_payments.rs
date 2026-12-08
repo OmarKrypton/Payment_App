@@ -22,8 +22,29 @@ pub struct BankPayDoc {
     pub amount: f64,
     #[serde(default)]
     pub doc_type: String,
+    /// Currency the saved document's amounts are expressed in (EGP/USD).
+    #[serde(default)]
+    pub doc_currency: String,
     #[serde(default)]
     pub remote: bool,
+}
+
+/// EGP/USD rates seen in the bank statements are around 50–55. A serial match
+/// whose amounts differ by a ratio in this band is treated as a foreign-currency
+/// document settled in EGP, not as a wrong amount.
+const FX_MIN_RATE: f64 = 45.0;
+const FX_MAX_RATE: f64 = 60.0;
+
+fn implied_fx_rate(doc_amount: f64, bank_amount: f64) -> Option<f64> {
+    if doc_amount <= 0.005 {
+        return None;
+    }
+    let rate = bank_amount / doc_amount;
+    if (FX_MIN_RATE..=FX_MAX_RATE).contains(&rate) {
+        Some(rate)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,16 +340,40 @@ pub fn scan_bank_statement(path: &str, docs: &[BankPayDoc]) -> Result<BankScanRe
             let cref = norm(&customer_ref);
             let dno = norm(&document_no);
             let acct_pkg = account_package(&account);
-            let mut best: Option<(&BankPayDoc, String)> = None;
+            let mut exact: Option<&BankPayDoc> = None;
+            let mut fx: Option<(&BankPayDoc, f64)> = None;
             for doc in docs {
                 if doc.doc_type == "import" || doc.amount <= 0.005 { continue; }
                 if !serial_matches(&cref, &dno, &doc.serial) { continue; }
                 if let (Some(a), Some(p)) = (acct_pkg.as_ref(), package_of(&doc.serial)) {
                     if a != &p { continue; }
                 }
-                if (doc.amount - amount).abs() > 0.02 { continue; }
-                best = Some((doc, "Serial and debit amount match".to_string()));
+                if (doc.amount - amount).abs() <= 0.02 {
+                    exact = Some(doc);
+                    break;
+                }
+                if fx.is_none() {
+                    if let Some(rate) = implied_fx_rate(doc.amount, amount) {
+                        fx = Some((doc, rate));
+                    }
+                }
             }
+            let best = exact
+                .map(|d| (d, "Serial and debit amount match".to_string()))
+                .or_else(|| fx.map(|(d, rate)| {
+                    let cur = if d.doc_currency.trim().is_empty() {
+                        "doc".to_string()
+                    } else {
+                        d.doc_currency.trim().to_uppercase()
+                    };
+                    (
+                        d,
+                        format!(
+                            "Serial matched; EGP/USD FX match at implied rate {:.2} ({} {:.2})",
+                            rate, cur, d.amount
+                        ),
+                    )
+                }));
             let (doc_id, doc_remote, doc_label, doc_serial, status, reason) = match best {
                 Some((d, why)) => (d.id.clone(), d.remote, d.label.clone(), d.serial.clone(), "matched".to_string(), why),
                 None => {
@@ -397,7 +442,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "d02m".into(), label: "ADT_D02M-202610-02-010".into(),
             serial: "ADT_D02M-202610-02-010".into(), amount: 50_692.56,
-            doc_type: "bank".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
         }];
         if let Ok(result) = scan_bank_statement(&path, &docs) {
             let row = result.rows.iter()
@@ -418,7 +463,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "main".into(), label: "ADT00-202609-02-112".into(),
             serial: "ADT00-202609-02-112".into(), amount: 9_310_787.1,
-            doc_type: "bank".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
         }];
         if let Ok(result) = scan_bank_statement(&path, &docs) {
             assert!(
@@ -434,7 +479,7 @@ mod tests {
         let docs = vec![BankPayDoc {
             id: "1".into(), label: "ADT_D01_MEP-202610-02-005".into(),
             serial: "ADT_D01_MEP-202610-02-005".into(), amount: 2_700_200.0,
-            doc_type: "bank".into(), remote: false,
+            doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
         }];
         let result = scan_bank_statement(
             "/home/omar/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx", &docs,
@@ -444,17 +489,47 @@ mod tests {
     }
 
     #[test]
+    fn implied_rate_detects_usd_settled_in_egp() {
+        assert_eq!(
+            implied_fx_rate(134_341.51, 6_804_209.40).map(|r| (r * 100.0).round() / 100.0),
+            Some(50.65)
+        );
+        // A ten-times data-entry error must not be mistaken for FX.
+        assert!(implied_fx_rate(111_076.14, 1_110_706.14).is_none());
+        assert!(implied_fx_rate(0.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn usd_document_matches_at_implied_fx_rate() {
+        let path = format!(
+            "{}/Downloads/Bank Statement-Updated up to the 25th-NOV.xlsx",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let docs = vec![BankPayDoc {
+            id: "usd".into(), label: "ADT00-202611-02-043".into(),
+            serial: "ADT00-202611-02-043".into(), amount: 134_341.51,
+            doc_type: "bank".into(), doc_currency: "USD".into(), remote: false,
+        }];
+        if let Ok(result) = scan_bank_statement(&path, &docs) {
+            let row = result.rows.iter().find(|r| r.doc_id == "usd")
+                .expect("USD document should match its EGP bank debit");
+            assert_eq!(row.status, "matched");
+            assert!(row.reason.contains("FX match"), "reason was {}", row.reason);
+        }
+    }
+
+    #[test]
     fn matches_real_statement_rows_by_serial_and_amount() {
         let docs = vec![
             BankPayDoc {
                 id: "1".into(), label: "ADT_D01_MEP-202610-02-005".into(),
                 serial: "ADT_D01_MEP-202610-02-005".into(), amount: 2_700_200.0,
-                doc_type: "bank".into(), remote: false,
+                doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
             },
             BankPayDoc {
                 id: "2".into(), label: "ADT_D01M_MEP-202610-02-009".into(),
                 serial: "ADT_D01M_MEP-202610-02-009".into(), amount: 4_460_089.86,
-                doc_type: "bank".into(), remote: false,
+                doc_type: "bank".into(), doc_currency: "EGP".into(), remote: false,
             },
         ];
         let path = format!(

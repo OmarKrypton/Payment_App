@@ -7336,6 +7336,7 @@ function App() {
           serial: String(parsed.doc_serial || h.label || ""),
           amount: toAbsAmount(parsed.val_10A),
           doc_type: String(parsed.doc_type || "bank"),
+          doc_currency: String(parsed.doc_currency || "EGP"),
           remote: !!h.remote,
         };
       });
@@ -8223,7 +8224,7 @@ function App() {
             </div>
             <div className="bank-payments-body">
               <p className="history-export-note">
-                {t("仅序列号与借方金额同时匹配时才标记为已付款。银行参考将写入文档，用于已付款清单导出。", "Documents are marked paid only when both serial and debit amount match. The bank reference is saved for the paid register export.")}
+                {t("仅序列号与借方金额同时匹配时才标记为已付款。若金额差为合理的 EGP/USD 汇率（45–60），会显示为外汇匹配；请复核后应用。银行参考将写入文档，用于已付款清单导出。", "Documents are marked paid when serial and debit amount match. A difference consistent with an EGP/USD rate of 45–60 is shown as an FX match for review. The bank reference is saved for the paid register export.")}
               </p>
               <div className="bank-payments-summary">
                 <span>{t("匹配", "Matched")}: {bankScanCounts.matched}</span>
