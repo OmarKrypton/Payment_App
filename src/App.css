@@ -4514,7 +4514,10 @@ mark.de-hl {
 /* ── Motion: tab views, dialogs and popovers ── */
 .tab-view {
   display: flex; flex-direction: column; gap: 12px; flex: 1;
-  animation: tab-view-in 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+  /* No fill mode: a retained transform would turn this into the containing
+     block for position:fixed modals, breaking their backdrop blur and making
+     them scroll with the content area. */
+  animation: tab-view-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 @keyframes tab-view-in {
   from { opacity: 0; transform: translateY(8px); }
