@@ -3980,6 +3980,40 @@ body {
 .entries-dates-sep { color: var(--text-muted); font-size: 12px; }
 .entries-dates-clear { width: 24px; height: 24px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.85); background: rgba(255,255,255,0.6); color: var(--text-muted); cursor: pointer; font-size: 10px; }
 .entries-dates-clear:hover { color: var(--red); background: var(--red-bg); border-color: #fecaca; }
+
+/* Multi-field search builder */
+.entries-filters { flex: 1 1 520px; min-width: 260px; display: flex; flex-direction: column; gap: 6px; }
+.entries-filter-row { display: flex; align-items: center; gap: 6px; }
+.entries-filter-field { flex: 0 0 142px; min-width: 0; }
+.entries-filter-value { flex: 1 1 220px; min-width: 160px; }
+.entries-filter-remove {
+  width: 26px; height: 26px; flex: none; border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.85); background: rgba(255,255,255,0.6);
+  color: var(--text-muted); cursor: pointer; font-size: 10px;
+}
+.entries-filter-remove:hover { color: var(--red); background: var(--red-bg); border-color: #fecaca; }
+.entries-filter-actions { display: flex; align-items: center; gap: 8px; padding: 1px 0 0 2px; }
+.entries-add-filter {
+  border: 1px dashed rgba(37,99,235,0.35); background: rgba(239,246,255,0.55);
+  color: #1d4ed8; font-family: inherit; font-size: 10.5px; font-weight: 700;
+  padding: 4px 10px; border-radius: 999px; cursor: pointer;
+}
+.entries-add-filter:hover { background: rgba(219,234,254,0.8); border-color: #93c5fd; }
+.entries-clear-filters {
+  border: none; background: transparent; color: var(--text-muted);
+  font-family: inherit; font-size: 10.5px; font-weight: 600; cursor: pointer;
+  padding: 4px 4px; border-radius: 6px;
+}
+.entries-clear-filters:hover { color: var(--red); background: var(--red-bg); }
+.entries-filter-note { font-size: 10px; color: var(--text-muted); }
+
+.entries-diff-stat { cursor: pointer; font-family: inherit; }
+.entries-diff-stat:hover { border-color: #fde68a; }
+.entries-diff-stat.active { background: #fffbeb; border-color: #f59e0b; color: #b45309; box-shadow: 0 0 0 2px rgba(245,158,11,0.18); }
+.entries-diff-stat.active b { color: #b45309; }
+.entries-item.has-diff .hc-bar { background: var(--orange); }
+.entries-diff-amount b { color: #b45309; }
+.entries-balance.diff { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; }
 .entries-tab .date-field {
   display: inline-flex; align-items: center; gap: 7px; position: relative;
   padding: 8px 11px; border-radius: 10px; min-width: 128px;

@@ -469,8 +469,8 @@ fn import_daily_entries(state: tauri::State<'_, DbState>, file_path: String) -> 
 #[tauri::command(async)]
 fn list_daily_entries(
     state: tauri::State<'_, DbState>,
-    search: String,
-    search_in: String,
+    filters: Vec<entries::DailyEntryFilter>,
+    only_diff: bool,
     date_from: String,
     date_to: String,
     offset: usize,
@@ -478,7 +478,7 @@ fn list_daily_entries(
 ) -> Result<entries::DailyEntriesList, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
-    entries::list(conn, &search, &search_in, &date_from, &date_to, offset, limit)
+    entries::list_filtered(conn, &filters, only_diff, &date_from, &date_to, offset, limit)
 }
 
 #[tauri::command]

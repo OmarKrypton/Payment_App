@@ -1239,10 +1239,10 @@ function App() {
   // ── Daily Entries (journal documents from Daily Entries PDF reports) ──
   const [deEntries, setDeEntries] = useState<any[]>([]);
   const [deTotal, setDeTotal] = useState(0);
-  const [deStats, setDeStats] = useState<any>({ total: 0, debit: 0, credit: 0, pages: 0, multipage: 0, paid_before: 0, files: 0, lines: 0 });
+  const [deStats, setDeStats] = useState<any>({ total: 0, debit: 0, credit: 0, pages: 0, multipage: 0, paid_before: 0, files: 0, lines: 0, differences: 0 });
   const [deLoading, setDeLoading] = useState(false);
-  const [deSearch, setDeSearch] = useState("");
-  const [deSearchIn, setDeSearchIn] = useState("all");
+  const [deFilters, setDeFilters] = useState<{ field: string; value: string }[]>([{ field: "all", value: "" }]);
+  const [deOnlyDiff, setDeOnlyDiff] = useState(false);
   const [deDateFrom, setDeDateFrom] = useState("");
   const [deDateTo, setDeDateTo] = useState("");
   const [deExpanded, setDeExpanded] = useState<Record<string, boolean>>({});
@@ -3940,15 +3940,42 @@ function App() {
   // ── Daily Entries tab ──────────────────────────────────────────────────────
   const DailyEntriesTab = () => {
     const fmtMoney = (n: number) => (n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    // Wrap every occurrence of the search text so the matched part is visible.
-    const q = deSearch.trim();
+    const terms = deFilters.map(f => f.value.trim()).filter(Boolean);
+    // Wrap every occurrence of every active search term so matched text is visible.
     const hl = (text: any) => {
       const s = String(text ?? "");
-      if (!q) return s;
-      const esc = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (!terms.length) return s;
+      const esc = terms
+        .slice()
+        .sort((a, b) => b.length - a.length)
+        .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("|");
       const parts = s.split(new RegExp(`(${esc})`, "ig"));
       return parts.map((p, i) => (i % 2 === 1 ? <mark key={i} className="de-hl">{p}</mark> : p));
     };
+    const deFieldOptions = [
+      { value: "all", label: t("任意字段", "Any field") },
+      { value: "doc", label: t("凭证号", "Doc. No") },
+      { value: "account_no", label: t("科目号", "Account No") },
+      { value: "account", label: t("科目名称", "Account name") },
+      { value: "value", label: t("金额 (借/贷)", "Value (debit / credit)") },
+      { value: "narration", label: t("摘要", "Narration") },
+    ];
+    const dePlaceholder = (field: string) => {
+      switch (field) {
+        case "doc": return t("凭证号…", "Doc. No…");
+        case "account_no": return t("科目号…", "Account No…");
+        case "account": return t("科目名称…", "Account name…");
+        case "value": return t("金额，如 1234.56", "Amount, e.g. 1234.56");
+        case "narration": return t("摘要…", "Narration…");
+        default: return t("搜索任意字段…", "Search any field…");
+      }
+    };
+    const updateDeFilter = (index: number, patch: Partial<{ field: string; value: string }>) =>
+      setDeFilters(prev => prev.map((f, i) => (i === index ? { ...f, ...patch } : f)));
+    const addDeFilter = () => setDeFilters(prev => [...prev, { field: "all", value: "" }]);
+    const removeDeFilter = (index: number) =>
+      setDeFilters(prev => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
     return (
       <div className="entries-tab">
         <div className="entries-header suppliers-header">
@@ -3990,32 +4017,62 @@ function App() {
             <span className="entries-stat ok">{t("借方", "Debit")} <b>{fmtMoney(deStats.debit)}</b></span>
             <span className="entries-stat warn">{t("贷方", "Credit")} <b>{fmtMoney(deStats.credit)}</b></span>
             <span className="entries-stat">{t("页数", "Pages")} <b>{deStats.pages}</b></span>
+            <button
+              type="button"
+              className={`entries-stat entries-diff-stat${deOnlyDiff ? " active" : ""}${(deStats.differences || 0) > 0 ? " bad" : ""}`}
+              aria-pressed={deOnlyDiff}
+              title={t("仅显示借方与贷方存在差额的凭证", "Show only documents whose debit and credit differ")}
+              onClick={() => setDeOnlyDiff(v => !v)}
+            >
+              {t("差额", "Differences")} <b>{deStats.differences || 0}</b>
+            </button>
           </div>
         </div>
 
         <div className="entries-toolbar">
-          <div className="entries-search">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" /></svg>
-            <input
-              className="field-input"
-              placeholder={t("搜索 凭证号、科目号、科目名称、金额或摘要…", "Search Doc. No, Account No, Account name, value or narration…")}
-              value={deSearch}
-              onChange={e => setDeSearch(e.target.value)}
-            />
+          <div className="entries-filters">
+            {deFilters.map((f, i) => (
+              <div className="entries-filter-row" key={i}>
+                <GlassSelect
+                  className="entries-filter-field"
+                  value={f.field}
+                  onChange={v => updateDeFilter(i, { field: v })}
+                  options={deFieldOptions}
+                  portal
+                />
+                <div className="entries-search entries-filter-value">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" /></svg>
+                  <input
+                    className="field-input"
+                    placeholder={dePlaceholder(f.field)}
+                    value={f.value}
+                    onChange={e => updateDeFilter(i, { value: e.target.value })}
+                  />
+                </div>
+                {deFilters.length > 1 && (
+                  <button
+                    type="button"
+                    className="entries-filter-remove"
+                    title={t("移除此条件", "Remove this condition")}
+                    onClick={() => removeDeFilter(i)}
+                  >✕</button>
+                )}
+              </div>
+            ))}
+            <div className="entries-filter-actions">
+              <button type="button" className="entries-add-filter" onClick={addDeFilter}>
+                ＋ {t("添加字段", "Add field")}
+              </button>
+              {terms.length > 0 && (
+                <button type="button" className="entries-clear-filters" onClick={() => setDeFilters([{ field: "all", value: "" }])}>
+                  {t("清除搜索", "Clear search")}
+                </button>
+              )}
+              {deFilters.length > 1 && (
+                <span className="entries-filter-note">{t("所有条件需同时满足", "All conditions must match")}</span>
+              )}
+            </div>
           </div>
-          <GlassSelect
-            className="entries-searchin"
-            value={deSearchIn}
-            onChange={setDeSearchIn}
-            options={[
-              { value: "all", label: t("全部字段", "All fields") },
-              { value: "doc", label: t("凭证号", "Doc. No") },
-              { value: "account_no", label: t("科目号", "Account No") },
-              { value: "account", label: t("科目名称", "Account name") },
-              { value: "value", label: t("金额 (借/贷)", "Value (debit / credit)") },
-              { value: "narration", label: t("摘要", "Narration") },
-            ]}
-          />
           <div className="entries-dates">
             <GlassDate value={deDateFrom} onChange={setDeDateFrom} placeholder={t("起始日期", "From date")} />
             <span className="entries-dates-sep">–</span>
@@ -4054,8 +4111,10 @@ function App() {
           )}
           {deEntries.map((e: any) => {
             const open = !!deExpanded[e.entry_key];
+            const diff = Math.abs((e.debit_total || 0) - (e.credit_total || 0));
+            const hasDiff = diff > 0.005;
             return (
-              <div key={e.entry_key} className="hc-item entries-item">
+              <div key={e.entry_key} className={`hc-item entries-item${hasDiff ? " has-diff" : ""}`}>
                 <span className="hc-bar" />
                 <div className="entries-row1" onClick={() => setDeExpanded(prev => ({ ...prev, [e.entry_key]: !prev[e.entry_key] }))}>
                   <span className={`entries-caret${open ? " open" : ""}`}><IconChevronRight size={15} /></span>
@@ -4073,7 +4132,17 @@ function App() {
                 <div className="entries-totals">
                   <span className="entries-totals-item"><span className="k">{t("借方合计", "Debit total")}</span><b className="dr">{fmtMoney(e.debit_total)}</b></span>
                   <span className="entries-totals-item"><span className="k">{t("贷方合计", "Credit total")}</span><b className="cr">{fmtMoney(e.credit_total)}</b></span>
-                  <span className={`entries-balance${e.balanced ? " ok" : " bad"}`}>{e.balanced ? `✓ ${t("借贷平衡", "Debits = Credits")}` : `⚠ ${t("借贷不平衡", "Debits ≠ Credits")}`}</span>
+                  {hasDiff && (
+                    <span className="entries-totals-item entries-diff-amount">
+                      <span className="k">{t("差额", "Difference")}</span><b>{fmtMoney(diff)}</b>
+                    </span>
+                  )}
+                  <span className={`entries-balance${!e.balanced ? " bad" : hasDiff ? " diff" : " ok"}`}>
+                    {!e.balanced
+                      ? `⚠ ${t("借贷不平衡", "Debits ≠ Credits")} · ${fmtMoney(diff)}`
+                      : hasDiff ? `≈ ${t("存在差额", "Difference")} ${fmtMoney(diff)}`
+                      : `✓ ${t("借贷平衡", "Debits = Credits")}`}
+                  </span>
                 </div>
                 {open && (
                   <div className="entries-lines">
@@ -5546,19 +5615,20 @@ function App() {
   };
 
   // ── Daily Entries: load / import / sync ────────────────────────────────────
-  const loadDailyEntries = useCallback(async (search: string, searchIn: string, dateFrom: string, dateTo: string, limit: number) => {
+  const loadDailyEntries = useCallback(async (filters: { field: string; value: string }[], onlyDiff: boolean, dateFrom: string, dateTo: string, limit: number) => {
     // The DB is opened on a worker thread after the window paints. Never issue
     // a DB command before it is ready; the tab effect below reruns when
     // `dbReady` flips and performs the real load.
     if (!dbReady) return;
     setDeLoading(true);
     try {
-      const res: any = await invoke("list_daily_entries", { search, searchIn, dateFrom, dateTo, offset: 0, limit });
+      const activeFilters = filters.filter(f => f.value.trim());
+      const res: any = await invoke("list_daily_entries", { filters: activeFilters, onlyDiff, dateFrom, dateTo, offset: 0, limit });
       setDeEntries(res?.entries || []);
       setDeTotal(res?.total ?? 0);
-      setDeStats(res?.stats || { total: 0, debit: 0, credit: 0, pages: 0, multipage: 0, paid_before: 0, files: 0, lines: 0 });
+      setDeStats(res?.stats || { total: 0, debit: 0, credit: 0, pages: 0, multipage: 0, paid_before: 0, files: 0, lines: 0, differences: 0 });
       // While searching, expand the results so the matched text is visible.
-      if (search.trim()) {
+      if (activeFilters.length > 0) {
         setDeExpanded(prev => {
           const next = { ...prev };
           for (const e of (res?.entries || [])) next[e.entry_key] = true;
@@ -5590,16 +5660,17 @@ function App() {
     if (tab !== "entries" || !dbReady) return;
     // Reopening the tab with an unchanged query is a no-op within the TTL; any
     // mutation bumps deRefresh, which changes the key and forces a reload.
-    const key = `${deSearch}|${deSearchIn}|${deDateFrom}|${deDateTo}|${deLimit}|${deRefresh}`;
+    const filtersKey = deFilters.map(f => `${f.field}:${f.value}`).join("|");
+    const key = `${filtersKey}|${deOnlyDiff ? "1" : "0"}|${deDateFrom}|${deDateTo}|${deLimit}|${deRefresh}`;
     if (isViewFresh("entries", key, ENTRIES_TTL_MS)) return;
     const id = setTimeout(() => {
       if (isViewFresh("entries", key, ENTRIES_TTL_MS)) return;
       markViewLoaded("entries", key);
-      loadDailyEntries(deSearch, deSearchIn, deDateFrom, deDateTo, deLimit);
+      loadDailyEntries(deFilters, deOnlyDiff, deDateFrom, deDateTo, deLimit);
       loadDeFiles();
     }, 200);
     return () => clearTimeout(id);
-  }, [tab, dbReady, deSearch, deSearchIn, deDateFrom, deDateTo, deLimit, deRefresh, loadDailyEntries, loadDeFiles]);
+  }, [tab, dbReady, deFilters, deOnlyDiff, deDateFrom, deDateTo, deLimit, deRefresh, loadDailyEntries, loadDeFiles]);
 
   // Two-way sync with the shared cloud store. Runs while the Daily Entries tab
   // is open (and periodically), so edits/deletions made on another device appear

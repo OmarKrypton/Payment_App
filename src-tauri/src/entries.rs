@@ -1123,6 +1123,18 @@ pub struct DailyEntriesStats {
     pub paid_before: usize,
     pub files: usize,
     pub lines: usize,
+    /// Documents whose debit and credit totals are not exactly equal.
+    pub differences: usize,
+}
+
+/// One condition in the Daily Entries search builder. Multiple conditions are
+/// combined with AND, so each one narrows the result further.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DailyEntryFilter {
+    #[serde(default)]
+    pub field: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1330,7 +1342,8 @@ fn stats_from_db(conn: &Connection) -> Result<DailyEntriesStats, String> {
     conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(debit_total),0), COALESCE(SUM(credit_total),0),
                 COALESCE(SUM(pages),0), COALESCE(SUM(CASE WHEN pages>1 THEN 1 ELSE 0 END),0),
-                COALESCE(SUM(line_count),0), COUNT(DISTINCT source_file)
+                COALESCE(SUM(line_count),0), COUNT(DISTINCT source_file),
+                COALESCE(SUM(CASE WHEN ABS(debit_total - credit_total) > 0.005 THEN 1 ELSE 0 END),0)
          FROM daily_entries",
         [],
         |r| {
@@ -1343,6 +1356,7 @@ fn stats_from_db(conn: &Connection) -> Result<DailyEntriesStats, String> {
                 paid_before: 0,
                 lines: r.get::<_, i64>(5)? as usize,
                 files: r.get::<_, i64>(6)? as usize,
+                differences: r.get::<_, i64>(7)? as usize,
             })
         },
     )
@@ -1358,14 +1372,36 @@ pub fn list(
     offset: usize,
     limit: usize,
 ) -> Result<DailyEntriesList, String> {
+    let filters = vec![DailyEntryFilter {
+        field: search_in.to_string(),
+        value: search.to_string(),
+    }];
+    list_filtered(conn, &filters, false, date_from, date_to, offset, limit)
+}
+
+/// Multi-field search: every non-empty filter adds an AND clause. A filter may
+/// target one column or all searchable columns. `only_differences` restricts the
+/// result to documents whose debit and credit totals differ.
+pub fn list_filtered(
+    conn: &Connection,
+    filters: &[DailyEntryFilter],
+    only_differences: bool,
+    date_from: &str,
+    date_to: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DailyEntriesList, String> {
     ensure_backfilled(conn)?;
     let stats = stats_from_db(conn)?;
-    let q = search.trim().to_lowercase();
     let mut clauses: Vec<String> = Vec::new();
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
-    if !q.is_empty() {
+    for filter in filters {
+        let q = filter.value.trim().to_lowercase();
+        if q.is_empty() {
+            continue;
+        }
         let like = format!("%{}%", q);
-        let cols: Vec<&str> = match search_in {
+        let cols: Vec<&str> = match filter.field.as_str() {
             "doc" => vec!["s_doc"],
             "account_no" => vec!["s_account_no"],
             "account" => vec!["s_account"],
@@ -1378,6 +1414,9 @@ pub fn list(
         for _ in &cols {
             args.push(rusqlite::types::Value::Text(like.clone()));
         }
+    }
+    if only_differences {
+        clauses.push("ABS(debit_total - credit_total) > 0.005".into());
     }
     if !date_from.is_empty() {
         clauses.push("date_key >= ?".into());
@@ -2085,5 +2124,65 @@ Contain Cu1   Local Currency          Curr. Rate  1   Local Amt. 1,030.76   Doc.
         assert_eq!(paid.len(), 1, "one later entry should be flagged");
         assert_eq!(paid[0].doc_no, "2002");
         assert_eq!(paid[0].paid_before_in[0].doc_no, "2001");
+    }
+
+    #[test]
+    fn multi_field_search_and_difference_filter() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let line = |account_no: &str, account: &str, debit: &str, credit: &str, narration: &str| DailyEntryLine {
+            account_no: account_no.into(),
+            account: account.into(),
+            currency: "Local Curr".into(),
+            local_value: String::new(),
+            debit: debit.into(),
+            credit: credit.into(),
+            narration: narration.into(),
+            from_document: String::new(),
+        };
+        let make = |doc: &str, lines: Vec<DailyEntryLine>| ParsedEntry {
+            doc_no: doc.into(),
+            serial: "".into(),
+            doc_date: "01-01-2026".into(),
+            source_page: 1,
+            pages: 1,
+            lines,
+            ..Default::default()
+        };
+        // 9001: debit 100, credit 90 -> a small 10.00 difference.
+        insert_entry(&conn, "file.pdf", "01-01-2026", &make("9001", vec![
+            line("100", "Cash", "100", "", "first"),
+            line("400", "Sales", "", "90", "first"),
+        ])).unwrap();
+        // 9002: balanced Cash document.
+        insert_entry(&conn, "file.pdf", "01-01-2026", &make("9002", vec![
+            line("100", "Cash", "100", "", "second"),
+            line("400", "Sales", "", "100", "second"),
+        ])).unwrap();
+        // 9003: balanced Bank document with the narration "alpha".
+        insert_entry(&conn, "file.pdf", "01-01-2026", &make("9003", vec![
+            line("101", "Bank", "100", "", "alpha"),
+            line("400", "Sales", "", "100", "alpha"),
+        ])).unwrap();
+
+        let cash_and_alpha = list_filtered(&conn, &[
+            DailyEntryFilter { field: "account".into(), value: "cash".into() },
+            DailyEntryFilter { field: "narration".into(), value: "alpha".into() },
+        ], false, "", "", 0, 100).unwrap();
+        assert_eq!(cash_and_alpha.total, 0, "AND semantics must require every condition");
+
+        let bank_and_alpha = list_filtered(&conn, &[
+            DailyEntryFilter { field: "account".into(), value: "bank".into() },
+            DailyEntryFilter { field: "narration".into(), value: "alpha".into() },
+        ], false, "", "", 0, 100).unwrap();
+        assert_eq!(bank_and_alpha.total, 1);
+        assert_eq!(bank_and_alpha.entries[0].doc_no, "9003");
+
+        let different = list_filtered(&conn, &[], true, "", "", 0, 100).unwrap();
+        assert_eq!(different.total, 1);
+        assert_eq!(different.entries[0].doc_no, "9001");
+        assert!((different.entries[0].debit_total - 100.0).abs() < 0.001);
+        assert!((different.entries[0].credit_total - 90.0).abs() < 0.001);
+        assert_eq!(different.stats.differences, 1);
     }
 }
