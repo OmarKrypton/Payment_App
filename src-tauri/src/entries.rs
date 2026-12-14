@@ -1363,6 +1363,9 @@ fn stats_from_db(conn: &Connection) -> Result<DailyEntriesStats, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Legacy single-field wrapper used by the Rust tests only; the Tauri command
+/// calls `list_filtered` directly.
+#[cfg(test)]
 pub fn list(
     conn: &Connection,
     search: &str,
