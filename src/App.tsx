@@ -1241,7 +1241,9 @@ function App() {
   const [deTotal, setDeTotal] = useState(0);
   const [deStats, setDeStats] = useState<any>({ total: 0, debit: 0, credit: 0, pages: 0, multipage: 0, paid_before: 0, files: 0, lines: 0, differences: 0 });
   const [deLoading, setDeLoading] = useState(false);
-  const [deFilters, setDeFilters] = useState<{ field: string; value: string }[]>([{ field: "all", value: "" }]);
+  const [deFilters, setDeFilters] = useState<{ field: string; value: string }[]>([]);
+  const [deDraftField, setDeDraftField] = useState("all");
+  const [deDraftValue, setDeDraftValue] = useState("");
   const [deOnlyDiff, setDeOnlyDiff] = useState(false);
   const [deDateFrom, setDeDateFrom] = useState("");
   const [deDateTo, setDeDateTo] = useState("");
@@ -3940,7 +3942,11 @@ function App() {
   // ── Daily Entries tab ──────────────────────────────────────────────────────
   const DailyEntriesTab = () => {
     const fmtMoney = (n: number) => (n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const terms = deFilters.map(f => f.value.trim()).filter(Boolean);
+    const draftTrimmed = deDraftValue.trim();
+    const activeFilters = draftTrimmed
+      ? [...deFilters, { field: deDraftField, value: draftTrimmed }]
+      : deFilters;
+    const terms = activeFilters.map(f => f.value.trim()).filter(Boolean);
     // Wrap every occurrence of every active search term so matched text is visible.
     const hl = (text: any) => {
       const s = String(text ?? "");
@@ -3971,11 +3977,21 @@ function App() {
         default: return t("搜索任意字段…", "Search any field…");
       }
     };
-    const updateDeFilter = (index: number, patch: Partial<{ field: string; value: string }>) =>
-      setDeFilters(prev => prev.map((f, i) => (i === index ? { ...f, ...patch } : f)));
-    const addDeFilter = () => setDeFilters(prev => [...prev, { field: "all", value: "" }]);
+    const deFieldLabel = (field: string) =>
+      deFieldOptions.find(o => o.value === field)?.label || field;
+    const commitDeDraft = () => {
+      const value = deDraftValue.trim();
+      if (!value) return;
+      const field = deDraftField || "all";
+      setDeFilters(prev => {
+        const duplicate = prev.some(f =>
+          f.field === field && f.value.trim().toLowerCase() === value.toLowerCase());
+        return duplicate ? prev : [...prev, { field, value }];
+      });
+      setDeDraftValue("");
+    };
     const removeDeFilter = (index: number) =>
-      setDeFilters(prev => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+      setDeFilters(prev => prev.filter((_, i) => i !== index));
     return (
       <div className="entries-tab">
         <div className="entries-header suppliers-header">
@@ -4031,47 +4047,70 @@ function App() {
 
         <div className="entries-toolbar">
           <div className="entries-filters">
-            {deFilters.map((f, i) => (
-              <div className="entries-filter-row" key={i}>
-                <GlassSelect
-                  className="entries-filter-field"
-                  value={f.field}
-                  onChange={v => updateDeFilter(i, { field: v })}
-                  options={deFieldOptions}
-                  portal
+            <GlassSelect
+              className="entries-filter-field"
+              value={deDraftField}
+              onChange={setDeDraftField}
+              options={deFieldOptions}
+              portal
+            />
+            <div className="entries-search entries-chip-search" title={t("按 Enter 添加条件；退格删除最后一个条件", "Press Enter to add a condition; Backspace removes the last one")}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" /></svg>
+              <div className="entries-chip-area">
+                {deFilters.map((f, i) => (
+                  <span
+                    className="entries-filter-chip"
+                    key={`${f.field}:${f.value}:${i}`}
+                    title={`${deFieldLabel(f.field)}: ${f.value}`}
+                  >
+                    <span className="entries-filter-chip-field">{deFieldLabel(f.field)}</span>
+                    <span className="entries-filter-chip-value">{f.value}</span>
+                    <button
+                      type="button"
+                      className="entries-filter-chip-x"
+                      title={t("移除此条件", "Remove this condition")}
+                      onClick={() => removeDeFilter(i)}
+                    >✕</button>
+                  </span>
+                ))}
+                <input
+                  className="entries-chip-input"
+                  placeholder={deFilters.length > 0
+                    ? t("再添加一个条件，按 Enter…", "Add another condition, press Enter…")
+                    : dePlaceholder(deDraftField)}
+                  value={deDraftValue}
+                  onChange={e => setDeDraftValue(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDeDraft();
+                    } else if (e.key === "Backspace" && !deDraftValue && deFilters.length > 0) {
+                      e.preventDefault();
+                      setDeFilters(prev => prev.slice(0, -1));
+                    } else if (e.key === "Escape") {
+                      if (deDraftValue) setDeDraftValue("");
+                      else setDeFilters([]);
+                    }
+                  }}
                 />
-                <div className="entries-search entries-filter-value">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" /></svg>
-                  <input
-                    className="field-input"
-                    placeholder={dePlaceholder(f.field)}
-                    value={f.value}
-                    onChange={e => updateDeFilter(i, { value: e.target.value })}
-                  />
-                </div>
-                {deFilters.length > 1 && (
-                  <button
-                    type="button"
-                    className="entries-filter-remove"
-                    title={t("移除此条件", "Remove this condition")}
-                    onClick={() => removeDeFilter(i)}
-                  >✕</button>
-                )}
               </div>
-            ))}
-            <div className="entries-filter-actions">
-              <button type="button" className="entries-add-filter" onClick={addDeFilter}>
-                ＋ {t("添加字段", "Add field")}
-              </button>
-              {terms.length > 0 && (
-                <button type="button" className="entries-clear-filters" onClick={() => setDeFilters([{ field: "all", value: "" }])}>
-                  {t("清除搜索", "Clear search")}
-                </button>
-              )}
-              {deFilters.length > 1 && (
-                <span className="entries-filter-note">{t("所有条件需同时满足", "All conditions must match")}</span>
-              )}
             </div>
+            <button
+              type="button"
+              className="entries-filter-add"
+              onClick={commitDeDraft}
+              disabled={!draftTrimmed}
+              title={t("添加此条件", "Add this condition")}
+            >＋</button>
+            {terms.length > 0 && (
+              <button
+                type="button"
+                className="entries-clear-filters"
+                onClick={() => { setDeFilters([]); setDeDraftValue(""); }}
+              >
+                {t("清除搜索", "Clear search")}
+              </button>
+            )}
           </div>
           <div className="entries-dates">
             <GlassDate value={deDateFrom} onChange={setDeDateFrom} placeholder={t("起始日期", "From date")} />
@@ -5660,17 +5699,22 @@ function App() {
     if (tab !== "entries" || !dbReady) return;
     // Reopening the tab with an unchanged query is a no-op within the TTL; any
     // mutation bumps deRefresh, which changes the key and forces a reload.
-    const filtersKey = deFilters.map(f => `${f.field}:${f.value}`).join("|");
+    // The uncommitted draft is searched live, exactly like the chips.
+    const draftValue = deDraftValue.trim();
+    const activeFilters = draftValue
+      ? [...deFilters, { field: deDraftField, value: draftValue }]
+      : deFilters;
+    const filtersKey = activeFilters.map(f => `${f.field}:${f.value}`).join("|");
     const key = `${filtersKey}|${deOnlyDiff ? "1" : "0"}|${deDateFrom}|${deDateTo}|${deLimit}|${deRefresh}`;
     if (isViewFresh("entries", key, ENTRIES_TTL_MS)) return;
     const id = setTimeout(() => {
       if (isViewFresh("entries", key, ENTRIES_TTL_MS)) return;
       markViewLoaded("entries", key);
-      loadDailyEntries(deFilters, deOnlyDiff, deDateFrom, deDateTo, deLimit);
+      loadDailyEntries(activeFilters, deOnlyDiff, deDateFrom, deDateTo, deLimit);
       loadDeFiles();
     }, 200);
     return () => clearTimeout(id);
-  }, [tab, dbReady, deFilters, deOnlyDiff, deDateFrom, deDateTo, deLimit, deRefresh, loadDailyEntries, loadDeFiles]);
+  }, [tab, dbReady, deFilters, deDraftField, deDraftValue, deOnlyDiff, deDateFrom, deDateTo, deLimit, deRefresh, loadDailyEntries, loadDeFiles]);
 
   // Two-way sync with the shared cloud store. Runs while the Daily Entries tab
   // is open (and periodically), so edits/deletions made on another device appear
