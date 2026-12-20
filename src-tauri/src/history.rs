@@ -1145,13 +1145,11 @@ pub fn credit_cancellations(conn: &Connection) -> Result<std::collections::HashM
     // This runs after the authoritative reference passes (so a referenced
     // invoice can never be stolen by a manual pick) and before the automatic
     // amount fallback (so the user's pick wins over an ambiguous guess).
-    let amount_match = |cn: &PoolMeta, inv: &PoolMeta| -> bool {
-        if (inv.grand_total - cn.grand_total).abs() > 0.02 { return false; }
-        let cn_date = date_only(&cn.issue_date);
-        let inv_date = date_only(&inv.issue_date);
-        !(cn_date.len() >= 10 && inv_date.len() >= 10 && inv_date > cn_date)
-    };
+    // A manual credit may be partial (smaller than the invoice): it is applied
+    // as a deduction on attach and only cancels the invoice once the group of
+    // manual credit notes assigned to it reaches the invoice total.
     let mut manual_handled: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut manual_groups: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     for (i, cn) in rows.iter().enumerate() {
         if !cn.doc_kind.eq_ignore_ascii_case("C") || !credit_ok(cn) { continue; }
         let refs: Vec<String> = serde_json::from_str(&cn.references_json).unwrap_or_default();
@@ -1160,12 +1158,21 @@ pub fn credit_cancellations(conn: &Connection) -> Result<std::collections::HashM
         if target_key.is_empty() { continue; }
         let Some(&j) = by_uuid.get(&target_key) else { continue };
         let inv = &rows[j];
-        if j == i || !is_invoice_kind(&inv.doc_kind) || !target_ok(cn, inv) || !amount_match(cn, inv) { continue; }
+        if j == i || !is_invoice_kind(&inv.doc_kind) || !target_ok(cn, inv) { continue; }
         if !inv.doc_status.is_empty() && !inv.doc_status.eq_ignore_ascii_case("Valid") { continue; }
-        let key = inv.uuid.trim().to_uppercase();
-        if out.contains_key(&key) { continue; }
-        out.insert(key, CreditCancellation { credit_note_id: cn.invoice_id.clone(), via: "manual".to_string() });
+        let cn_date = date_only(&cn.issue_date);
+        let inv_date = date_only(&inv.issue_date);
+        if cn_date.len() >= 10 && inv_date.len() >= 10 && inv_date > cn_date { continue; }
         manual_handled.insert(i);
+        manual_groups.entry(inv.uuid.trim().to_uppercase()).or_default().push(i);
+    }
+    for (key, cns) in manual_groups {
+        let Some(&inv_i) = by_uuid.get(&key) else { continue };
+        let inv = &rows[inv_i];
+        let credited: f64 = cns.iter().map(|&i| rows[i].grand_total).sum();
+        if credited + 0.02 >= inv.grand_total && !out.contains_key(&key) {
+            out.insert(key, CreditCancellation { credit_note_id: rows[cns[0]].invoice_id.clone(), via: "manual".to_string() });
+        }
     }
 
     // Fallback for credit notes that carry no ETA `references` at all. Only an
@@ -1240,9 +1247,9 @@ pub fn credit_cancellations(conn: &Connection) -> Result<std::collections::HashM
 }
 
 /// Store (or clear, with an empty `target_uuid`) the user's choice of which
-/// invoice a reference-less credit note offsets. The choice is validated with
-/// the same rules as automatic amount matching, so a bad pick can never cancel
-/// an unrelated document.
+/// invoice a reference-less credit note offsets. The credit note may be
+/// smaller than the invoice (a partial credit that reduces it); it may not be
+/// larger, and must match the seller, currency and issue-date rules.
 pub fn set_credit_note_target(conn: &Connection, credit_uuid: &str, target_uuid: &str) -> Result<(), String> {
     let credit_key = credit_uuid.trim().to_uppercase();
     if credit_key.is_empty() { return Err("Credit note uuid is required".to_string()); }
@@ -1281,8 +1288,8 @@ pub fn set_credit_note_target(conn: &Connection, credit_uuid: &str, target_uuid:
         if !same_currency(&cn_currency, &inv_currency) {
             return Err("The chosen invoice uses a different currency".to_string());
         }
-        if (inv_total - cn_total).abs() > 0.02 {
-            return Err("The chosen invoice total does not match the credit note".to_string());
+        if cn_total > inv_total + 0.02 {
+            return Err("The credit note is larger than the chosen invoice".to_string());
         }
         if inv_deleted.is_some() || (!inv_status.is_empty() && !inv_status.eq_ignore_ascii_case("Valid")) {
             return Err("The chosen invoice is not valid".to_string());
@@ -1855,6 +1862,42 @@ mod pool_supersede_tests {
         // Clearing the choice restores the ambiguous (no auto-cancel) state.
         set_credit_note_target(&conn, "UUID-CN-1", "").unwrap();
         assert!(credit_cancellations(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_partial_credit_target_reduces_then_cancels_when_summed() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let mut inv = sample_seller("INV-1", "UUID-INV-1", "Valid", "111");
+        inv.grand_total = 1000.0;
+        add_to_pool(&conn, &inv, "<x/>", "inv.xml").unwrap();
+        let mut cn1 = sample_seller("CN-1", "UUID-CN-1", "Valid", "111");
+        cn1.invoice_type_code = "C".to_string();
+        cn1.grand_total = 400.0;
+        add_to_pool(&conn, &cn1, "<x/>", "cn1.xml").unwrap();
+        let mut cn2 = sample_seller("CN-2", "UUID-CN-2", "Valid", "111");
+        cn2.invoice_type_code = "C".to_string();
+        cn2.grand_total = 600.0;
+        add_to_pool(&conn, &cn2, "<x/>", "cn2.xml").unwrap();
+
+        // A smaller credit note may be assigned: it reduces the invoice on
+        // attach, but does not cancel it.
+        set_credit_note_target(&conn, "UUID-CN-1", "UUID-INV-1").unwrap();
+        assert!(!credit_cancellations(&conn).unwrap().contains_key("UUID-INV-1"));
+
+        // Once the assigned credits cover the invoice total, it is cancelled.
+        set_credit_note_target(&conn, "UUID-CN-2", "UUID-INV-1").unwrap();
+        let cancels = credit_cancellations(&conn).unwrap();
+        let c = cancels.get("UUID-INV-1").expect("summed manual credits must cancel");
+        assert_eq!(c.via, "manual");
+
+        // A credit note larger than the invoice is rejected.
+        let mut cn3 = sample_seller("CN-3", "UUID-CN-3", "Valid", "111");
+        cn3.invoice_type_code = "C".to_string();
+        cn3.grand_total = 1200.0;
+        add_to_pool(&conn, &cn3, "<x/>", "cn3.xml").unwrap();
+        assert!(set_credit_note_target(&conn, "UUID-CN-3", "UUID-INV-1").is_err());
     }
 
     #[test]

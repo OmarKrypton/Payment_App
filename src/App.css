@@ -1050,6 +1050,11 @@ body {
   background: #f5f3ff;
   border-color: #ddd6fe;
 }
+.attached-pill.credit {
+  color: #0369a1;
+  background: #e0f2fe;
+  border-color: #bae6fd;
+}
 .attached-pill.manual {
   color: #64748b;
   background: #f1f5f9;

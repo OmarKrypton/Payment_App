@@ -39,6 +39,10 @@ interface ImportEntry {
   seller_tax_id?: string;
   attached_uuid?: string;
   exclude_split?: boolean; // excluded from the EGP/USD summary amounts
+  credit_note_ids?: string[];
+  credit_net?: string;
+  credit_vat?: string;
+  credit_wht?: string;
 }
 
 interface InvoiceData {
@@ -53,6 +57,10 @@ interface InvoiceData {
   attached_uuid?: string;
   currency?: string;        // invoice currency from the pool (EGP/USD/...)
   exchange_rate?: number;   // ETA rate of that invoice (1 for EGP)
+  credit_note_ids?: string[]; // credit notes applied against this invoice
+  credit_net?: string;      // total credited net amount
+  credit_vat?: string;      // total credited VAT amount
+  credit_wht?: string;      // total credited WHT amount
 }
 
 interface ImportCostRow {
@@ -1775,7 +1783,7 @@ function App() {
           }
         }
         return (
-        <div key={i} className={`invoice-row${inv.attached_invoice || inv.attached_uuid || showCur || isDuplicate ? ' has-pill' : ''}`}>
+        <div key={i} className={`invoice-row${inv.attached_invoice || inv.attached_uuid || showCur || isDuplicate || inv.credit_note_ids?.length ? ' has-pill' : ''}`}>
           <div className="invoice-company">
             {inv.attached_invoice && (
               <div className="attached-pill" title={`${t("已附加发票", "Attached invoice")}: ${inv.attached_invoice}`}>✓ {inv.attached_invoice}</div>
@@ -1793,6 +1801,14 @@ function App() {
             {etaPill && (
               <div className={`attached-pill ${etaPill.cls}`} title={etaPill.title}>{etaPill.label}</div>
             )}
+            {inv.credit_note_ids?.length ? (
+              <div
+                className="attached-pill credit"
+                title={`${t("贷项通知单部分减抵", "Partially reduced by credit notes")}: ${inv.credit_note_ids.join(", ")}`}
+              >
+                {t("贷项减抵", "Credit")} −{fmtShort(Number(inv.credit_net || 0) + Number(inv.credit_vat || 0) - Number(inv.credit_wht || 0))}
+              </div>
+            ) : null}
             {isCreditNote(poolFor(inv)) && (
               <div className="attached-pill cn" title={t("该文档是贷项通知单，不能付款", "This document is a credit note and cannot be paid")}>
                 {t("贷项通知单", "Credit Note")}
@@ -6323,13 +6339,87 @@ function App() {
     return String(Number(rate.toFixed(4)));
   };
 
+  // Credit notes that partially reduce an invoice (referenced single-target
+  // credit notes and manually assigned no-reference credit notes). Full
+  // credits are already marked cancelled by the Rust pool logic and blocked
+  // from attaching; this only carries the partial deduction onto the row.
+  const creditOffsetForInvoice = (inv: any) => {
+    const invUuid = String(inv?.uuid || inv?.attached_uuid || "").trim().toUpperCase();
+    const invSeller = String(inv?.seller_tax_id || "").trim();
+    const invCurrency = String(inv?.currency || "EGP").trim().toUpperCase();
+    const invDate = String(inv?.issue_date || "").slice(0, 10);
+    let net = 0, vat = 0, wht = 0, total = 0;
+    const ids: string[] = [];
+    if (!invUuid || !invSeller) return { ids, net, vat, wht, total };
+    for (const cn of poolList as any[]) {
+      if (!isCreditNote(cn)) continue;
+      if (cn.delete_requested_at != null) continue;
+      if (cn.doc_status && cn.doc_status !== "Valid") continue;
+      if (String(cn.seller_tax_id || "").trim() !== invSeller) continue;
+      if (String(cn.currency || "EGP").trim().toUpperCase() !== invCurrency) continue;
+      let refs: string[] = [];
+      try { refs = JSON.parse(cn.references_json || "[]"); } catch { refs = []; }
+      const nonEmpty = refs.map((r: any) => String(r || "").trim()).filter(Boolean);
+      let applies = false;
+      if (nonEmpty.length === 1) {
+        applies = nonEmpty[0].toUpperCase() === invUuid;
+      } else if (nonEmpty.length === 0) {
+        const target = String(cn.credit_target_uuid || "").trim().toUpperCase();
+        if (target && target === invUuid) {
+          const cnDate = String(cn.issue_date || "").slice(0, 10);
+          applies = !(invDate.length >= 10 && cnDate.length >= 10 && invDate > cnDate);
+        }
+      }
+      if (!applies) continue;
+      ids.push(String(cn.invoice_id || cn.uuid || ""));
+      net += Number(cn.net_amount || 0);
+      vat += Number(cn.total_vat || 0);
+      wht += Number(cn.total_wht || 0);
+      total += Number(cn.grand_total || 0);
+    }
+    return { ids, net, vat, wht, total };
+  };
+
+  const creditMetaForPool = (p: any) => {
+    const offset = creditOffsetForInvoice(p);
+    if (offset.ids.length === 0) return {};
+    return {
+      credit_note_ids: offset.ids,
+      credit_net: Math.min(offset.net, Number(p.net_amount ?? 0)).toFixed(2),
+      credit_vat: Math.min(offset.vat, Number(p.total_vat ?? 0)).toFixed(2),
+      credit_wht: Math.min(offset.wht, Number(p.total_wht ?? 0)).toFixed(2),
+    };
+  };
+
+  // Where a credit note applies and whether the cumulative credit against that
+  // invoice fully cancels it or partially reduces it.
+  const creditNoteTargetInfo = (cn: any) => {
+    if (!isCreditNote(cn)) return null;
+    let refs: string[] = [];
+    try { refs = JSON.parse(cn.references_json || "[]"); } catch { refs = []; }
+    const nonEmpty = refs.map((r: any) => String(r || "").trim()).filter(Boolean);
+    if (nonEmpty.length > 1) return null;
+    const targetUuid = (nonEmpty.length === 1 ? nonEmpty[0] : String(cn.credit_target_uuid || "").trim()).toUpperCase();
+    if (!targetUuid) return null;
+    const target = (poolList as any[]).find((x: any) =>
+      !isCreditNote(x) && String(x.uuid || "").trim().toUpperCase() === targetUuid);
+    if (!target) return null;
+    const offset = creditOffsetForInvoice(target);
+    return { target, offset, full: offset.total + 0.02 >= Number(target.grand_total || 0) };
+  };
+
   const poolToImportEntry = (p: any) => {
-    const net = p.net_amount ?? 0;
+    const net = Number(p.net_amount ?? 0);
     const vatPct = net > 0 ? Math.round(((p.total_vat ?? 0) / net) * 100) : 14;
     const whtPct = net > 0 ? Math.round(((p.total_wht ?? 0) / net) * 100) : 0;
+    const offset = creditOffsetForInvoice(p);
+    const effNet = Math.max(0, net - offset.net);
+    const creditNet = Math.min(offset.net, net);
+    const creditVat = Math.min(offset.vat, Number(p.total_vat ?? 0));
+    const creditWht = Math.min(offset.wht, Number(p.total_wht ?? 0));
     return {
       service_name: `${p.seller_name || p.invoice_id} ${p.invoice_id}`.trim(),
-      amount: net.toFixed(2),
+      amount: effNet.toFixed(2),
       rate: importRateForPoolInvoice(p),
       free_wht: false,
       wht_rate: `${whtPct}%`,
@@ -6339,6 +6429,32 @@ function App() {
       seller_tax_id: p.seller_tax_id || "",
       company_name: p.seller_name || "",
       attached_uuid: p.uuid || "",
+      ...(offset.ids.length > 0 ? {
+        credit_note_ids: offset.ids,
+        credit_net: creditNet.toFixed(2),
+        credit_vat: creditVat.toFixed(2),
+        credit_wht: creditWht.toFixed(2),
+      } : {}),
+    };
+  };
+
+  const poolToBankInvoice = (p: any) => {
+    const offset = creditOffsetForInvoice(p);
+    const net = Number(p.net_amount ?? 0);
+    const vat = Number(p.total_vat ?? 0);
+    const wht = Number(p.total_wht ?? 0);
+    return {
+      invoice_no: p.invoice_id,
+      seller_tax_id: p.seller_tax_id || "",
+      amount: Math.max(0, net - offset.net).toFixed(2),
+      vat: Math.max(0, vat - offset.vat).toFixed(2),
+      wht: Math.max(0, wht - offset.wht).toFixed(2),
+      company_name: p.seller_name || "",
+      attached_invoice: p.invoice_id,
+      attached_uuid: p.uuid || "",
+      currency: p.currency || "EGP",
+      exchange_rate: p.exchange_rate || 0,
+      ...creditMetaForPool(p),
     };
   };
 
@@ -6476,7 +6592,7 @@ function App() {
         showAlert(t("该发票已在此文档中", "This invoice is already in this document"));
         return;
       }
-      current[idx] = entryImp(same);
+      current[idx] = { ...entryImp(same), ...creditMetaForPool(p) };
       nextEntries = current;
     } else {
       nextEntries = [...current, poolToImportEntry(p)];
@@ -6518,6 +6634,7 @@ function App() {
           attached_invoice: p.invoice_id,
           attached_uuid: p.uuid || "",
           seller_tax_id: same.seller_tax_id || p.seller_tax_id || "",
+          ...creditMetaForPool(p),
         };
         toClaim.push(p);
       } else {
@@ -6560,7 +6677,6 @@ function App() {
     if (data.doc_type === "import") return attachImportEntryFromPool(id);
     const p = poolList.find((x: any) => x.id === id);
     if (!p) return;
-    const invoiceId = p.invoice_id;
     const blocked = poolBlockedReason(p);
     if (blocked) {
       showAlert(blocked);
@@ -6571,18 +6687,7 @@ function App() {
       showAlert(t("该发票已在此文档中", "This invoice is already in this document"));
       return;
     }
-    const arr = [...currentInvoices, {
-      invoice_no: invoiceId,
-      seller_tax_id: p.seller_tax_id || "",
-      amount: (p.net_amount ?? 0).toFixed(2),
-      vat: (p.total_vat ?? 0).toFixed(2),
-      wht: (p.total_wht ?? 0).toFixed(2),
-      company_name: p.seller_name || "",
-      attached_invoice: invoiceId,
-      attached_uuid: p.uuid || "",
-      currency: p.currency || "EGP",
-      exchange_rate: p.exchange_rate || 0,
-    }];
+    const arr = [...currentInvoices, poolToBankInvoice(p)];
     const nextForm = withBuyerTaxFromPool(
       { ...formRef.current, invoices: arr },
       [p],
@@ -6638,18 +6743,7 @@ function App() {
     }
     const arr = [
       ...currentInvoices,
-      ...fresh.map((p) => ({
-        invoice_no: p!.invoice_id,
-        seller_tax_id: p!.seller_tax_id || "",
-        amount: (p!.net_amount ?? 0).toFixed(2),
-        vat: (p!.total_vat ?? 0).toFixed(2),
-        wht: (p!.total_wht ?? 0).toFixed(2),
-        company_name: p!.seller_name || "",
-        attached_invoice: p!.invoice_id,
-        attached_uuid: p!.uuid || "",
-        currency: p!.currency || "EGP",
-        exchange_rate: p!.exchange_rate || 0,
-      })),
+      ...fresh.map((p) => poolToBankInvoice(p)),
     ];
     const nextForm = withBuyerTaxFromPool(
       { ...formRef.current, invoices: arr },
@@ -7152,6 +7246,10 @@ function App() {
         : p.cancelled_via === "manual" ? ` (${t("手动指定", "selected manually")})` : "";
       return `${t("该发票已被贷项通知单取消", "Invoice cancelled by credit note")}: ${p.cancelled_by || ""}${how}`;
     }
+    const creditOffset = creditOffsetForInvoice(p);
+    if (creditOffset.ids.length > 0 && creditOffset.total + 0.02 >= Number(p.grand_total || 0)) {
+      return `${t("该发票已被贷项通知单全额抵销，无法使用", "This invoice is fully offset by credit notes and cannot be used")}: ${creditOffset.ids.join(", ")}`;
+    }
     if (p.doc_status && p.doc_status !== "Valid") {
       return `${t("发票已被拒绝或取消，无法使用", "Rejected/cancelled invoices cannot be used")}: ${p.invoice_id}`;
     }
@@ -7161,9 +7259,10 @@ function App() {
     return null;
   };
 
-  // Candidate invoices a reference-less credit note may cancel: same seller,
-  // currency and total, valid, issued on/before the credit note. Mirrors the
-  // rules enforced by Rust set_credit_note_target.
+  // Candidate invoices a reference-less credit note may apply to: same seller,
+  // currency, valid, issued on/before the credit note, and large enough to
+  // absorb the credit (equal total fully cancels; smaller credit reduces).
+  // Mirrors the rules enforced by Rust set_credit_note_target.
   const creditNoteCandidates = (cn: any): any[] => {
     if (!isCreditNote(cn)) return [];
     let refs: string[] = [];
@@ -7177,7 +7276,7 @@ function App() {
       if (isCreditNote(x) || isDebitNote(x)) return false;
       if (!cnSeller || String(x.seller_tax_id || "").trim() !== cnSeller) return false;
       if (String(x.currency || "EGP").trim().toUpperCase() !== cnCurrency) return false;
-      if (Math.abs(Number(x.grand_total || 0) - Number(cn.grand_total || 0)) > 0.02) return false;
+      if (Number(cn.grand_total || 0) > Number(x.grand_total || 0) + 0.02) return false;
       if (x.doc_status && x.doc_status !== "Valid") return false;
       if (x.delete_requested_at != null) return false;
       const invDate = String(x.issue_date || "").slice(0, 10);
@@ -7761,7 +7860,7 @@ function App() {
                 <div className="acct-name">{(authUser || "").split("@")[0]}</div>
                 <div className="acct-status"><span className={`doc-dot${synced ? "" : " red"}`} />{synced ? t("已同步", "Synced") : t("未同步", "Not synced")}</div>
               </div>
-              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} title={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} data-tip={t("设置", "Settings")} aria-label={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
                 <IconSettings size={14} />
               </button>
             </>
@@ -7772,7 +7871,7 @@ function App() {
                 <div className="acct-name">{t("登录以同步", "Sign in to sync")}</div>
                 <div className="acct-status">{t("跨设备共享快照数据", "Share snapshots across devices")}</div>
               </div>
-              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} title={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} data-tip={t("设置", "Settings")} aria-label={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
                 <IconSettings size={14} />
               </button>
             </>
@@ -8601,6 +8700,7 @@ function App() {
                           : [];
                         const cnCandidates = credit ? creditNoteCandidates(p) : [];
                         const cnSelectedUuid = String(p.credit_target_uuid || "").trim().toUpperCase();
+                        const cnTargetInfo = credit ? creditNoteTargetInfo(p) : null;
                         return (
                         <div key={p.id} className={`hc-item pool-card ${cardCls}${dim ? " dim" : ""}`}>
                           <span className="hc-bar" />
@@ -8672,27 +8772,33 @@ function App() {
                               </div>
                               {credit && (
                                 <div className="hc-cn-ref">
-                                  {cnRefIds.length > 0
-                                    ? `↳ ${t("抵销", "Cancels")}: ${cnRefIds.join(", ")}`
-                                    : manualMatchedIds.length > 0
-                                      ? `↳ ${t("抵销（手动指定）", "Cancels (selected manually)")}: ${manualMatchedIds.join(", ")}`
-                                      : amountMatchedIds.length > 0
-                                      ? `↳ ${t("抵销（按金额匹配）", "Cancels (matched by amount)")}: ${amountMatchedIds.join(", ")}`
-                                      : cnRefs.length > 0
-                                        ? t("↳ 关联发票不在池中（无法自动取消）", "↳ Linked invoice not in pool (cannot auto-cancel)")
-                                        : t("↳ 未关联发票（无法自动取消）", "↳ No linked invoice (cannot auto-cancel)")}
+                                  {cnTargetInfo
+                                    ? cnTargetInfo.full
+                                      ? `↳ ${t("抵销", "Cancels")}: ${cnTargetInfo.target.invoice_id}`
+                                      : `↳ ${t("减抵", "Reduces")}: ${cnTargetInfo.target.invoice_id} (${cnTargetInfo.offset.total.toFixed(2)} / ${Number(cnTargetInfo.target.grand_total || 0).toFixed(2)})`
+                                    : cnRefIds.length > 0
+                                      ? `↳ ${t("抵销", "Cancels")}: ${cnRefIds.join(", ")}`
+                                      : manualMatchedIds.length > 0
+                                        ? `↳ ${t("抵销（手动指定）", "Cancels (selected manually)")}: ${manualMatchedIds.join(", ")}`
+                                        : amountMatchedIds.length > 0
+                                        ? `↳ ${t("抵销（按金额匹配）", "Cancels (matched by amount)")}: ${amountMatchedIds.join(", ")}`
+                                        : cnRefs.length > 0
+                                          ? t("↳ 关联发票不在池中（无法自动取消）", "↳ Linked invoice not in pool (cannot auto-cancel)")
+                                          : cnCandidates.length > 0
+                                            ? t("↳ 未关联发票（可在下方选择要减抵的发票）", "↳ No linked invoice (choose an invoice to reduce below)")
+                                            : t("↳ 未关联发票（无法自动取消）", "↳ No linked invoice (cannot auto-cancel)")}
                                 </div>
                               )}
                               {credit && cnRefs.length === 0 && cnCandidates.length > 0 && (
                                 <div className="hc-cn-choices">
-                                  <span className="hc-cn-choices-label">{t("取消哪张发票", "Cancel which invoice")}:</span>
+                                  <span className="hc-cn-choices-label">{t("选择要减抵的发票", "Apply to which invoice")}:</span>
                                   {cnCandidates.map((x: any) => {
                                     const selected = cnSelectedUuid === String(x.uuid || "").trim().toUpperCase();
                                     return (
                                       <button
                                         key={String(x.uuid || x.id)}
                                         className={`hc-cn-choice${selected ? " sel" : ""}`}
-                                        title={selected ? t("当前选择", "Currently selected") : t("点击让此贷项通知单取消该发票", "Click to let this credit note cancel the invoice")}
+                                        title={selected ? t("当前选择", "Currently selected") : t("点击将此贷项通知单应用于该发票（同额则抵销，较小则减抵）", "Click to apply this credit note to the invoice (equal cancels, smaller reduces)")}
                                         onClick={() => chooseCreditNoteTarget(p, String(x.uuid || ""))}
                                       >{x.invoice_id}</button>
                                     );

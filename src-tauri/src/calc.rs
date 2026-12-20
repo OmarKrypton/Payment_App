@@ -233,6 +233,10 @@ mod tests {
             attached_invoice: String::new(),
             seller_tax_id: String::new(),
             attached_uuid: String::new(),
+            credit_note_ids: Vec::new(),
+            credit_net: String::new(),
+            credit_vat: String::new(),
+            credit_wht: String::new(),
         }];
         let result = recalculate(&data);
         assert_eq!(result.import_total_costs, 5_500.0, "500 cost + 100 × 50 commercial");

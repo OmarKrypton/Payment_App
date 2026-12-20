@@ -1049,6 +1049,10 @@ mod import_split_tests {
             attached_invoice: attached_invoice.into(),
             seller_tax_id: seller_tax_id.into(),
             attached_uuid: "".into(),
+            credit_note_ids: Vec::new(),
+            credit_net: String::new(),
+            credit_vat: String::new(),
+            credit_wht: String::new(),
         }
     }
 

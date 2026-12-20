@@ -778,38 +778,47 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                 let inv_amt = inv.get("amount").and_then(|v| v.as_str())
                     .and_then(|s| s.replace(',', "").parse::<f64>().ok())
                     .unwrap_or(0.0);
-
-                // Check net amount (amount before VAT)
-                if it_net > 0.0 && inv_amt > 0.0 {
-                    // Form amount could be net or gross — check both
-                    let diff_net = (it_net - inv_amt).abs();
-                    let diff_gross = (it_grand - inv_amt).abs();
-                    if diff_net > 0.5 && diff_gross > 0.5 {
-                        issues.push(ValidationIssue {
-                            field: "Invoice Amount".into(),
-                            xml_value: format!("Net: {:.2} / Gross: {:.2}", it_net, it_grand),
-                            form_value: format!("{:.2}", inv_amt),
-                            severity: "error".into(),
-                            message: format!("Invoice amount differs — XML net {:.2} / gross {:.2} vs form {:.2}", it_net, it_grand, inv_amt),
-                        });
-                    }
-                }
-
-                // Check VAT amount against this invoice row's own VAT.
                 let inv_num = |key: &str| -> f64 {
                     inv.get(key)
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.replace(',', "").parse::<f64>().ok())
                         .unwrap_or(0.0)
                 };
-                if it_vat > 0.0 {
+                // Partial credit notes attached to this invoice row reduce the
+                // amount the XML should be compared against.
+                let credit_net = inv_num("credit_net");
+                let credit_vat = inv_num("credit_vat");
+                let credit_wht = inv_num("credit_wht");
+                let eff_net = it_net - credit_net;
+                let eff_vat = it_vat - credit_vat;
+                let eff_wht = it_wht - credit_wht;
+                let eff_grand = it_grand - credit_net - credit_vat + credit_wht;
+
+                // Check net amount (amount before VAT)
+                if eff_net > 0.0 && inv_amt > 0.0 {
+                    // Form amount could be net or gross — check both
+                    let diff_net = (eff_net - inv_amt).abs();
+                    let diff_gross = (eff_grand - inv_amt).abs();
+                    if diff_net > 0.5 && diff_gross > 0.5 {
+                        issues.push(ValidationIssue {
+                            field: "Invoice Amount".into(),
+                            xml_value: format!("Net: {:.2} / Gross: {:.2}", eff_net, eff_grand),
+                            form_value: format!("{:.2}", inv_amt),
+                            severity: "error".into(),
+                            message: format!("Invoice amount differs — XML net {:.2} / gross {:.2} vs form {:.2}", eff_net, eff_grand, inv_amt),
+                        });
+                    }
+                }
+
+                // Check VAT amount against this invoice row's own VAT.
+                if eff_vat > 0.0 {
                     let form_vat_total = inv_num("vat");
                     if form_vat_total > 0.0 {
-                        let diff = (it_vat - form_vat_total).abs();
+                        let diff = (eff_vat - form_vat_total).abs();
                         if diff > 0.5 {
                             issues.push(ValidationIssue {
                                 field: "Total VAT".into(),
-                                xml_value: format!("{:.2}", it_vat),
+                                xml_value: format!("{:.2}", eff_vat),
                                 form_value: format!("{:.2}", form_vat_total),
                                 severity: "error".into(),
                                 message: format!("Total VAT differs by {:.2}", diff),
@@ -819,14 +828,14 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                 }
 
                 // Check WHT amount against this invoice row's own WHT.
-                if it_wht > 0.0 {
+                if eff_wht > 0.0 {
                     let form_wht_total = inv_num("wht");
                     if form_wht_total > 0.0 {
-                        let diff = (it_wht - form_wht_total).abs();
+                        let diff = (eff_wht - form_wht_total).abs();
                         if diff > 0.5 {
                             issues.push(ValidationIssue {
                                 field: "Total WHT".into(),
-                                xml_value: format!("{:.2}", it_wht),
+                                xml_value: format!("{:.2}", eff_wht),
                                 form_value: format!("{:.2}", form_wht_total),
                                 severity: "error".into(),
                                 message: format!("Total WHT differs by {:.2}", diff),
@@ -900,10 +909,14 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                     .map(|&i| &entries[i])
                     .collect();
 
-                let entry_numbers = |entry: &serde_json::Value| -> (f64, f64, f64, f64, f64, bool) {
-                    let amt = entry.get("amount").and_then(|v| v.as_str())
+                let json_num = |value: &serde_json::Value, key: &str| -> f64 {
+                    value.get(key)
+                        .and_then(|v| v.as_str())
                         .and_then(|s| s.replace(',', "").parse::<f64>().ok())
-                        .unwrap_or(0.0);
+                        .unwrap_or(0.0)
+                };
+                let entry_numbers = |entry: &serde_json::Value| -> (f64, f64, f64, f64, f64, bool) {
+                    let amt = json_num(entry, "amount");
                     let rate = entry.get("rate").and_then(|v| v.as_str())
                         .and_then(|s| s.replace(',', "").parse::<f64>().ok())
                         .unwrap_or(1.0);
@@ -917,10 +930,15 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                     (amt * rate, amt, rate, vat_rate, wht_rate, free_wht)
                 };
 
-                // Aggregate totals across all matched entries
+                // Aggregate totals across all matched entries. Partial credit
+                // notes already reduced the entry amounts; their stored credit
+                // amounts are subtracted from the original XML totals below.
                 let mut form_total = 0.0;
                 let mut form_vat_total = 0.0;
                 let mut form_wht_total = 0.0;
+                let mut credit_net_total = 0.0;
+                let mut credit_vat_total = 0.0;
+                let mut credit_wht_total = 0.0;
                 for e in &matched {
                     let (_egp, amt, _rate, vat_rate, wht_rate, free_wht) = entry_numbers(e);
                     form_total += amt;
@@ -928,15 +946,21 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                     if !free_wht {
                         form_wht_total += amt * wht_rate / 100.0;
                     }
+                    credit_net_total += json_num(e, "credit_net");
+                    credit_vat_total += json_num(e, "credit_vat");
+                    credit_wht_total += json_num(e, "credit_wht");
                 }
+                let eff_it_net = it_net - credit_net_total;
+                let eff_it_vat = it_vat - credit_vat_total;
+                let eff_it_wht = it_wht - credit_wht_total;
 
                 // Check net amount against the sum of matching entries
-                if it_net > 0.0 && form_total > 0.0 {
-                    let diff = (it_net - form_total).abs();
+                if eff_it_net > 0.0 && form_total > 0.0 {
+                    let diff = (eff_it_net - form_total).abs();
                     if diff > 0.5 {
                         issues.push(ValidationIssue {
                             field: "Total Net Amount".into(),
-                            xml_value: format!("{:.2}", it_net),
+                            xml_value: format!("{:.2}", eff_it_net),
                             form_value: format!("{:.2}", form_total),
                             severity: "error".into(),
                             message: format!("Total net amount differs by {:.2} — sum of matching services is {:.2}", diff, form_total),
@@ -945,12 +969,12 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                 }
 
                 // Check total VAT
-                if it_vat > 0.0 && form_vat_total > 0.0 {
-                    let diff = (it_vat - form_vat_total).abs();
+                if eff_it_vat > 0.0 && form_vat_total > 0.0 {
+                    let diff = (eff_it_vat - form_vat_total).abs();
                     if diff > 0.5 {
                         issues.push(ValidationIssue {
                             field: "Total VAT".into(),
-                            xml_value: format!("{:.2}", it_vat),
+                            xml_value: format!("{:.2}", eff_it_vat),
                             form_value: format!("{:.2}", form_vat_total),
                             severity: "error".into(),
                             message: format!("Total VAT differs by {:.2} — expected from matching services", diff),
@@ -959,26 +983,26 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                 }
 
                 // Check total WHT
-                if it_wht > 0.0 && form_wht_total > 0.0 {
-                    let diff = (it_wht - form_wht_total).abs();
+                if eff_it_wht > 0.0 && form_wht_total > 0.0 {
+                    let diff = (eff_it_wht - form_wht_total).abs();
                     if diff > 0.5 {
                         issues.push(ValidationIssue {
                             field: "Total WHT".into(),
-                            xml_value: format!("{:.2}", it_wht),
+                            xml_value: format!("{:.2}", eff_it_wht),
                             form_value: format!("{:.2}", form_wht_total),
                             severity: "error".into(),
                             message: format!("Total WHT differs by {:.2} — expected from matching services", diff),
                         });
                     }
-                } else if it_wht > 0.0 && form_wht_total == 0.0 {
+                } else if eff_it_wht > 0.0 && form_wht_total == 0.0 {
                     issues.push(ValidationIssue {
                         field: "Total WHT".into(),
-                        xml_value: format!("{:.2}", it_wht),
+                        xml_value: format!("{:.2}", eff_it_wht),
                         form_value: "0.00".into(),
                         severity: "warning".into(),
                         message: "XML invoice has WHT but matching services have none (0% or free_wht)".into(),
                     });
-                } else if form_wht_total > 0.0 && it_wht == 0.0 {
+                } else if form_wht_total > 0.0 && (eff_it_wht - 0.0).abs() <= 0.5 {
                     issues.push(ValidationIssue {
                         field: "Total WHT".into(),
                         xml_value: "0.00".into(),
@@ -1000,13 +1024,14 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                         let entry = matched[i];
                         let (_egp, amt, _rate, vat_rate, _wht_rate, _free_wht) = entry_numbers(entry);
                         let line_ttl = xml_line.line_total;
-                        if line_ttl > 0.0 && amt > 0.0 && (line_ttl - amt).abs() > 0.5 {
+                        let eff_line_ttl = (line_ttl - json_num(entry, "credit_net")).max(0.0);
+                        if eff_line_ttl > 0.0 && amt > 0.0 && (eff_line_ttl - amt).abs() > 0.5 {
                             issues.push(ValidationIssue {
                                 field: format!("Line {} Amount", i + 1),
-                                xml_value: format!("{:.2}", line_ttl),
+                                xml_value: format!("{:.2}", eff_line_ttl),
                                 form_value: format!("{:.2}", amt),
                                 severity: "error".into(),
-                                message: format!("Line amount differs by {:.2} (form amount)", (line_ttl - amt).abs()),
+                                message: format!("Line amount differs by {:.2} (form amount)", (eff_line_ttl - amt).abs()),
                             });
                         }
                         if xml_line.vat_rate > 0.0 && vat_rate > 0.0 && (xml_line.vat_rate - vat_rate).abs() > 0.5 {
@@ -1054,20 +1079,28 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
                     || normalize_id(form_seller) == normalize_id(&invoice.seller_tax_id)
             });
             if let Some(inv) = matching_inv {
-                let inv_amt = inv.get("amount").and_then(|v| v.as_str())
-                    .and_then(|s| s.replace(',', "").parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                if inv_amt > 0.0 && it_grand > 0.0 {
+                let inv_num = |key: &str| -> f64 {
+                    inv.get(key).and_then(|v| v.as_str())
+                        .and_then(|s| s.replace(',', "").parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                };
+                let inv_amt = inv_num("amount");
+                let credit_net = inv_num("credit_net");
+                let credit_vat = inv_num("credit_vat");
+                let credit_wht = inv_num("credit_wht");
+                let eff_net = it_net - credit_net;
+                let eff_grand = it_grand - credit_net - credit_vat + credit_wht;
+                if inv_amt > 0.0 && eff_grand > 0.0 {
                     // Form amount could be net or gross — check both
-                    let diff_net = (it_net - inv_amt).abs();
-                    let diff_gross = (it_grand - inv_amt).abs();
+                    let diff_net = (eff_net - inv_amt).abs();
+                    let diff_gross = (eff_grand - inv_amt).abs();
                     if diff_net > 0.5 && diff_gross > 0.5 {
                         issues.push(ValidationIssue {
                             field: "Commercial Invoice Amount".into(),
-                            xml_value: format!("Net: {:.2} / Gross: {:.2}", it_net, it_grand),
+                            xml_value: format!("Net: {:.2} / Gross: {:.2}", eff_net, eff_grand),
                             form_value: format!("{:.2}", inv_amt),
                             severity: "error".into(),
-                            message: format!("Commercial invoice amount differs — XML net {:.2} / gross {:.2} vs form {:.2}", it_net, it_grand, inv_amt),
+                            message: format!("Commercial invoice amount differs — XML net {:.2} / gross {:.2} vs form {:.2}", eff_net, eff_grand, inv_amt),
                         });
                     }
                 }
@@ -1341,6 +1374,65 @@ mod tests {
         let res = validate_eta_against_form(&inv, form_json).unwrap();
         assert_eq!(res.matched_entry_indices, vec![0, 1]);
         assert!(res.is_valid, "split line must validate against the sum: {:#?}", res.issues);
+    }
+
+    #[test]
+    fn bank_partial_credit_validates_effective_amounts() {
+        let xml = r#"<document>
+  <internalId>CN-PARTIAL</internalId>
+  <issuerId>111111111</issuerId><receiverId>222222222</receiverId>
+  <netAmount>100</netAmount><total>114</total>
+  <document>
+    {"invoiceLines":[{"description":"Service","quantity":1,
+      "unitValue":{"currencySold":"EGP","amountEGP":100,"amountSold":100},
+      "netTotal":100,"taxableItems":[{"taxType":"T1","amount":14,"subType":"V009","rate":14}]}],
+     "taxTotals":[{"taxType":"T1","amount":14}],"netAmount":100,"totalAmount":114}
+  </document>
+</document>"#;
+        let inv = parse_eta_xml(xml).unwrap();
+        let form = r#"{
+            "doc_type": "bank",
+            "invoices": [{"invoice_no": "CN-PARTIAL", "seller_tax_id": "111111111",
+                "amount": "90", "vat": "12.6", "wht": "0",
+                "credit_net": "10", "credit_vat": "1.4", "credit_wht": "0"}]
+        }"#;
+        let res = validate_eta_against_form(&inv, form).unwrap();
+        assert!(res.is_valid, "partial credit effective totals must validate: {:#?}", res.issues);
+    }
+
+    #[test]
+    fn import_partial_credit_validates_effective_amounts() {
+        let form_json = r#"{
+            "doc_type": "import",
+            "buyer_tax_id": "100489095",
+            "seller_tax_ids": ["721067026"],
+            "invoices": [{"invoice_no": "0205 ADT", "seller_tax_id": "721067026", "amount": "2500",
+                "credit_net": "100", "credit_vat": "14", "credit_wht": "3"}],
+            "import_entries": [
+                {"service_name": "Clearing A Inv: 0205 ADT", "amount": "900", "rate": "1",
+                 "vat_rate": "14%", "wht_rate": "3%", "free_wht": false,
+                 "credit_net": "100", "credit_vat": "14", "credit_wht": "3"},
+                {"service_name": "Clearing B Inv: 0205 ADT", "amount": "1600", "rate": "1",
+                 "vat_rate": "14%", "wht_rate": "3%", "free_wht": false}
+            ]
+        }"#;
+        let xml = r#"<document>
+  <internalId>0205 ADT</internalId>
+  <issuerId>721067026</issuerId>
+  <receiverId>100489095</receiverId>
+  <netAmount>2600</netAmount>
+  <total>2964</total>
+  <document>
+    {"invoiceLines":[{"description":"Clearing","quantity":1,"netTotal":2600,"taxableItems":[
+      {"taxType":"T2","amount":364,"subType":"Tbl01","rate":14},
+      {"taxType":"T4","amount":78,"subType":"W004","rate":3}]}],
+     "taxTotals":[{"taxType":"T2","amount":364},{"taxType":"T4","amount":78}],
+     "netAmount":2600,"totalAmount":2964}
+  </document>
+</document>"#;
+        let inv = parse_eta_xml(xml).unwrap();
+        let res = validate_eta_against_form(&inv, form_json).unwrap();
+        assert!(res.is_valid, "import partial credit effective totals must validate: {:#?}", res.issues);
     }
 
     #[test]

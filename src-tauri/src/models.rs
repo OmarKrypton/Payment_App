@@ -266,6 +266,15 @@ pub struct InvoiceData {
     pub exchange_rate: f64,
     #[serde(default)]
     pub description: String,
+    /// Credit notes applied against this invoice (partial or full).
+    #[serde(default)]
+    pub credit_note_ids: Vec<String>,
+    #[serde(default)]
+    pub credit_net: String,
+    #[serde(default)]
+    pub credit_vat: String,
+    #[serde(default)]
+    pub credit_wht: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +309,14 @@ pub struct ImportEntry {
     pub seller_tax_id: String,
     #[serde(default)]
     pub attached_uuid: String,
+    #[serde(default)]
+    pub credit_note_ids: Vec<String>,
+    #[serde(default)]
+    pub credit_net: String,
+    #[serde(default)]
+    pub credit_vat: String,
+    #[serde(default)]
+    pub credit_wht: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
