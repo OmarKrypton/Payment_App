@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -7,7 +7,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
 import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, clearPoolDeletedForDocumentRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
-import { IconSave, IconHistory, IconNewSession, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger } from "./icons";
+import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
 // CSCEC's buyer tax ID is fixed for every settlement document. Keep it in one
@@ -1182,6 +1182,32 @@ function App() {
       try { localStorage.setItem("sidebar_collapsed", next ? "1" : "0"); } catch {}
       return next;
     });
+  }, []);
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [quickSearchQuery, setQuickSearchQuery] = useState("");
+  const [quickSearchFilter, setQuickSearchFilter] = useState<"all" | "doc" | "supplier" | "pool" | "page">("all");
+  const [quickSearchIndex, setQuickSearchIndex] = useState(0);
+  const [sidebarSections, setSidebarSections] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem("sidebar_sections") || '{"document":true,"workspace":true,"integrations":true}'); } catch { return { document: true, workspace: true, integrations: true }; }
+  });
+  const toggleSidebarSection = useCallback((key: string) => {
+    setSidebarSections(prev => {
+      const next = { ...prev, [key]: !prev[key] };
+      try { localStorage.setItem("sidebar_sections", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, []);
+  const quickSearchInputRef = useRef<HTMLInputElement>(null);
+  const openQuickSearch = useCallback(() => {
+    setQuickSearchOpen(true);
+    setQuickSearchIndex(0);
+    setTimeout(() => quickSearchInputRef.current?.focus(), 0);
+  }, []);
+  const closeQuickSearch = useCallback(() => {
+    setQuickSearchOpen(false);
+    setQuickSearchQuery("");
+    setQuickSearchFilter("all");
+    setQuickSearchIndex(0);
   }, []);
   const [computed, setComputed] = useState<CalcResult>(EMPTY_CALC);
   const [ackedWarningSig, setAckedWarningSig] = useState("");
@@ -7545,6 +7571,187 @@ function App() {
     }
   };
 
+  const quickSearchItems = useMemo(() => {
+    const items: Array<{
+      type: "doc" | "supplier" | "pool" | "page";
+      group: string;
+      icon: any;
+      tone: string;
+      title: string;
+      sub: string;
+      badge: string;
+      badgeTone: string;
+      action: () => void;
+      key: string;
+      hay: string;
+    }> = [];
+
+    const docsSource = (historyList && historyList.length > 0 ? historyList : savedDocsIndex).slice(0, 120);
+    for (const d of docsSource as any[]) {
+      const label = String(d.label || d.doc_serial || "").trim();
+      if (!label) continue;
+      const isRemote = !!d.remote;
+      const id = d.id;
+      const docType = d.doc_type === "import" ? t("进口", "Import") : t("银行", "Bank");
+      const paid = d.paid === true;
+      const decision = String(d.final_decision || "");
+      const subParts = [docType];
+      if (d.created_at) subParts.push(String(d.created_at).slice(0, 16).replace("T", " "));
+      if (d.owner) subParts.push(String(d.owner).split("@")[0]);
+      const badge = paid ? t("已付款", "Paid") : decision === "approve" ? t("已批准", "Approved") : decision === "reject" ? t("已拒绝", "Rejected") : decision === "conditional" ? t("有条件", "Conditional") : t("文档", "Doc");
+      const badgeTone = paid ? "teal" : decision === "approve" ? "green" : decision === "reject" ? "amber" : "blue";
+      items.push({
+        type: "doc",
+        group: t("文档", "Documents"),
+        icon: IconFileDoc,
+        tone: "green",
+        title: label,
+        sub: subParts.join(" · "),
+        badge,
+        badgeTone,
+        key: `doc-${isRemote ? "r" : "l"}-${id ?? label}`,
+        hay: `${label} ${docType} ${decision} ${paid ? "paid" : "unpaid"} ${d.notes || ""}`.toLowerCase(),
+        action: () => {
+          if (id != null) {
+            void loadSnapshotNow(Number(id), isRemote, label);
+          } else {
+            const hit = historyList.find((h) => h.label === label);
+            if (hit) void loadSnapshotNow(hit.id, !!hit.remote, hit.label);
+            else { showHistoryModal(); setHistorySearch(label); void loadHistoryList(label, true); }
+          }
+        },
+      });
+    }
+
+    for (const s of (supplierData || []).slice(0, 120) as any[]) {
+      const name = String(s.name || s.poolName || s.taxId || "").trim();
+      const taxId = String(s.taxId || "").trim();
+      if (!name && !taxId) continue;
+      items.push({
+        type: "supplier",
+        group: t("供应商", "Suppliers"),
+        icon: IconBuilding,
+        tone: "blue",
+        title: name || taxId,
+        sub: [taxId ? `Tax ID ${taxId}` : "", `${s.docCount || 0} ${t("份文档", "docs")}`].filter(Boolean).join(" · "),
+        badge: t("供应商", "Supplier"),
+        badgeTone: "blue",
+        key: `supplier-${taxId || name}`,
+        hay: `${name} ${taxId} ${s.poolName || ""}`.toLowerCase(),
+        action: () => { setTab("suppliers"); setSupplierSearch(String(name || taxId)); },
+      });
+    }
+
+    for (const p of (poolList || []).slice(0, 120) as any[]) {
+      const inv = String(p.invoice_id || p.id || "").trim();
+      if (!inv) continue;
+      const company = String(p.company_name || p.seller_name || "").trim();
+      const seller = String(p.seller_tax_id || "").trim();
+      const amt = p.amount != null ? String(p.amount) : "";
+      const currency = String(p.currency || "").trim();
+      const status = String(p.status || "");
+      items.push({
+        type: "pool",
+        group: t("发票池", "Invoice Pool"),
+        icon: IconLayers,
+        tone: "violet",
+        title: inv,
+        sub: [company || seller, [amt, currency].filter(Boolean).join(" ")].filter(Boolean).join(" · "),
+        badge: status === "used" ? t("已认领", "Claimed") : t("未认领", "Available"),
+        badgeTone: status === "used" ? "amber" : "violet",
+        key: `pool-${p.uuid || p.id || inv}`,
+        hay: `${inv} ${company} ${seller} ${status} ${currency}`.toLowerCase(),
+        action: () => { openPool(); setPoolSearch(inv); },
+      });
+    }
+
+    const pages: Array<{ title: string; sub: string; icon: any; tone: string; action: () => void; key: string; hay: string }> = [
+      { title: t("银行单据", "Bank Document"), sub: t("文档", "Document"), icon: IconBank, tone: "", action: () => { setTab("bank"); updateField("doc_type", "bank"); }, key: "page-bank", hay: "bank document 银行" },
+      { title: t("进口单据", "Import Document"), sub: t("文档", "Document"), icon: IconTruck, tone: "", action: () => { setTab("import"); updateField("doc_type", "import"); }, key: "page-import", hay: "import document 进口" },
+      { title: t("日报分录", "Daily Entries"), sub: t("工作区", "Workspace"), icon: IconList, tone: "teal", action: () => setTab("entries"), key: "page-entries", hay: "daily entries journal 日报分录" },
+      { title: t("供应商", "Suppliers"), sub: t("工作区", "Workspace"), icon: IconBuilding, tone: "blue", action: () => setTab("suppliers"), key: "page-suppliers", hay: "suppliers 供应商" },
+      { title: t("发票池", "Invoice Pool"), sub: t("工作区", "Workspace"), icon: IconLayers, tone: "violet", action: () => openPool(), key: "page-pool", hay: "invoice pool 发票池" },
+      { title: t("历史记录", "History Browser"), sub: t("文档", "Document"), icon: IconHistory, tone: "", action: () => showHistoryModal(), key: "page-history", hay: "history browser 历史记录" },
+      { title: t("设置", "Settings"), sub: t("应用", "App"), icon: IconSettings, tone: "", action: () => { setSettingsSection("account"); setTab("settings"); }, key: "page-settings", hay: "settings 设置" },
+    ];
+    for (const pg of pages) {
+      items.push({
+        type: "page",
+        group: t("页面", "Jump to"),
+        icon: pg.icon,
+        tone: pg.tone,
+        title: pg.title,
+        sub: pg.sub,
+        badge: t("页面", "View"),
+        badgeTone: "",
+        key: pg.key,
+        hay: pg.hay.toLowerCase(),
+        action: pg.action,
+      });
+    }
+
+    return items;
+  }, [historyList, savedDocsIndex, supplierData, poolList, t, deStats.total]);
+
+  const filteredQuickSearch = useMemo(() => {
+    const q = quickSearchQuery.trim().toLowerCase();
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+    return quickSearchItems.filter((it) => {
+      if (quickSearchFilter !== "all" && it.type !== quickSearchFilter) return false;
+      if (!terms.length) return true;
+      return terms.every((term) => it.hay.includes(term) || it.title.toLowerCase().includes(term) || it.sub.toLowerCase().includes(term));
+    }).slice(0, 40);
+  }, [quickSearchItems, quickSearchQuery, quickSearchFilter]);
+
+  useEffect(() => {
+    if (quickSearchIndex >= filteredQuickSearch.length) {
+      setQuickSearchIndex(Math.max(0, filteredQuickSearch.length - 1));
+    }
+  }, [filteredQuickSearch.length, quickSearchIndex]);
+
+  useEffect(() => {
+    if (!quickSearchOpen) return;
+    if (historyList.length === 0) void loadHistoryList("", false);
+  }, [quickSearchOpen]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const typing = tag === "input" || tag === "textarea" || tag === "select" || (e.target as HTMLElement | null)?.isContentEditable;
+      if (e.key === "/" && !typing && !quickSearchOpen) {
+        e.preventDefault();
+        openQuickSearch();
+        return;
+      }
+      if (!quickSearchOpen) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeQuickSearch();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setQuickSearchIndex((i) => Math.min(i + 1, Math.max(0, filteredQuickSearch.length - 1)));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setQuickSearchIndex((i) => Math.max(i - 1, 0));
+        return;
+      }
+      if (e.key === "Enter") {
+        const item = filteredQuickSearch[quickSearchIndex];
+        if (item) {
+          e.preventDefault();
+          item.action();
+          closeQuickSearch();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [quickSearchOpen, filteredQuickSearch, quickSearchIndex, openQuickSearch, closeQuickSearch]);
+
   const bankRowKey = (r: any) => `${r.sheet}|${r.row}`;
 
   const scanBankPayments = async () => {
@@ -7728,179 +7935,216 @@ function App() {
         );
       })()}
       <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`}>
-        <div className="sidebar-header">
-          <div className="brand">
-            <div className="brand-icon">
+        {sidebarCollapsed ? (
+          <div className="sb-rail">
+            <div className="rail-logo-mark" aria-hidden="true">
               <img src="/assets/vouchify.svg" alt="Vouchify" />
             </div>
-            <div className="brand-text">
-              <h2>Vouchify</h2>
-              <p>{t("付款凭证", "Payment Voucher")}</p>
-            </div>
-            <button
-              className="sidebar-toggle"
-              data-tip={sidebarCollapsed ? t("展开", "Expand") : t("收起", "Collapse")}
-              onClick={toggleSidebar}
-            >
-              <IconChevronRight size={16} style={{ transform: sidebarCollapsed ? "rotate(0deg)" : "rotate(180deg)", transition: "transform 0.2s" }} />
+            <button className="rail-btn" data-tip={t("展开", "Expand")} aria-label={t("展开", "Expand")} onClick={toggleSidebar}>
+              <IconPanelOpen size={16} />
             </button>
+            <button className="rail-btn search" data-tip={t("快速搜索 (/)", "Quick search (/)")} aria-label={t("快速搜索", "Quick search")} onClick={openQuickSearch}>
+              <IconSearch size={16} />
+            </button>
+            <span className="rail-div" />
+            <button className={`rail-btn${tab === "bank" ? " on" : ""}`} data-tip={t("银行", "Bank")} aria-label={t("银行", "Bank")} onClick={() => { setTab("bank"); updateField("doc_type", "bank"); }}>
+              <IconBank size={16} />
+            </button>
+            <button className={`rail-btn${tab === "import" ? " on" : ""}`} data-tip={t("进口", "Import")} aria-label={t("进口", "Import")} onClick={() => { setTab("import"); updateField("doc_type", "import"); }}>
+              <IconTruck size={16} />
+            </button>
+            <button className={`rail-btn${tab === "entries" ? " on" : ""}`} data-tip={t("日报分录", "Daily Entries")} aria-label={t("日报分录", "Daily Entries")} onClick={() => setTab("entries")}>
+              <IconList size={16} />
+              {deStats.total > 0 && <span className="rail-badge">{deStats.total > 99 ? "99+" : deStats.total}</span>}
+            </button>
+            <button className={`rail-btn${tab === "suppliers" ? " on" : ""}`} data-tip={t("供应商", "Suppliers")} aria-label={t("供应商", "Suppliers")} onClick={() => setTab("suppliers")}>
+              <IconBuilding size={16} />
+              {supplierData.length > 0 && <span className="rail-badge">{supplierData.length > 99 ? "99+" : supplierData.length}</span>}
+            </button>
+            <button className="rail-btn" data-tip={t("发票池", "Invoice Pool")} aria-label={t("发票池", "Invoice Pool")} onClick={openPool}>
+              <IconLayers size={16} />
+              {availablePoolCount > 0 && <span className="rail-badge">{availablePoolCount > 99 ? "99+" : availablePoolCount}</span>}
+            </button>
+            <button className="rail-btn" data-tip={t("打开 ETA 门户", "Open ETA portal")} aria-label={t("打开 ETA 门户", "Open ETA portal")} onClick={() => openUrl("https://invoicing.eta.gov.eg").catch(err => showAlert(`${t("无法打开浏览器", "Failed to open browser")}: ${err}`))}>
+              <IconGlobe size={16} />
+            </button>
+            <div className="rail-foot">
+              <button className="rail-avatar" data-tip={authUser || t("登录以同步", "Sign in to sync")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+                {authUser ? authUser.charAt(0).toUpperCase() : "?"}
+              </button>
+              <button className="rail-save" data-tip={t("保存", "Save")} aria-label={t("保存", "Save")} onClick={saveSnapshot}>
+                <IconSave size={15} color="#fff" />
+              </button>
+            </div>
           </div>
-        </div>
-        {/* Current document */}
-        <div className="sidebar-doc">
-          <div className="doc-top">
-            <span className="doc-serial" title={data.doc_serial || draftLabel(data.draft_no ?? draftNo)}>
-              {data.doc_serial || draftLabel(data.draft_no ?? draftNo)}
-            </span>
-            <span className={`doc-pill ${docPill.cls}`}>
-              {docPill.label}
-            </span>
-            {!isImport && data.paid && <span className="doc-pill paid">✓ {t("已付款", "Paid")}</span>}
-          </div>
-          <div className="doc-context">
-            {`${(isImport ? (data.import_entries ?? []).filter((e: any) => e.attached_invoice) : (data.invoices ?? [])).length} ${t("发票", "invoices")}`}
-            {data.buyer_tax_id ? ` · ${data.buyer_tax_id}` : ""}
-          </div>
-          <div className="doc-chips">
-            <span className="chip">{isImport ? t("进口", "Import") : t("银行", "Bank")}</span>
-            <span className="doc-sync">
-              <span className={`doc-dot${synced ? "" : " red"}`} />
-              {synced ? t("已同步", "Synced") : t("未同步", "Not synced")}
-            </span>
-          </div>
-          {!isImport && (
-            <div className={`doc-pay-row${data.paid ? " is-paid" : ""}`}>
-              <span className="doc-pay-state">
-                {data.paid
-                  ? `✓ ${t("已付款", "Paid")}${data.paid_at ? ` · ${paidDateLabel(data.paid_at)}` : ""}`
-                  : `○ ${t("未付款", "Unpaid")}`}
+        ) : (
+          <>
+            <div className="sb-head">
+              <div className="sb-brand">
+                <div className="sb-logo-mark">
+                  <img src="/assets/vouchify.svg" alt="Vouchify" />
+                </div>
+                <div className="sb-brand-text">
+                  <div className="sb-brand-name">Vouchify</div>
+                  <div className="sb-brand-sub">{t("税务工作台", "Tax workspace")}</div>
+                </div>
+              </div>
+              <button className="sb-icon-btn" data-tip={t("收起", "Collapse")} aria-label={t("收起侧边栏", "Collapse sidebar")} onClick={toggleSidebar}>
+                <IconPanelClose size={15} />
+              </button>
+            </div>
+
+            <button className="sb-quick-search" onClick={openQuickSearch}>
+              <IconSearch size={15} />
+              <span className="sb-qs-text">
+                <span className="sb-qs-label">{t("快速搜索", "Quick search")}</span>
+                <span className="sb-qs-hint">{t("发票、供应商、文档…", "Invoices, suppliers, documents…")}</span>
               </span>
-              <button
-                className={`doc-pay-btn${data.paid ? " unpay" : ""}`}
-                onClick={() => requestPaidChange(!data.paid, { kind: "current" })}
-                title={overwriteTarget ? t("立即更新保存的文档", "Updates the saved document immediately") : t("保存文档时一并保存", "Saved with the document")}
-              >
-                {data.paid ? `↺ ${t("标记未付款", "Mark unpaid")}` : `✓ ${t("标记已付款", "Mark paid")}`}
-              </button>
+              <kbd>/</kbd>
+            </button>
+
+            <div className="sb-doc">
+              <div className="sb-doc-top">
+                <span className="sb-doc-kicker">{t("当前文档", "Current document")}</span>
+                <span className={`sb-pill ${docPill.cls}`}>{docPill.label}</span>
+              </div>
+              <div className="sb-doc-serial" title={data.doc_serial || draftLabel(data.draft_no ?? draftNo)}>
+                {data.doc_serial || draftLabel(data.draft_no ?? draftNo)}
+              </div>
+              <div className="sb-doc-meta">
+                <span className="sb-pill type">{isImport ? t("进口", "Import") : t("银行", "Bank")}</span>
+                <span>{`${(isImport ? (data.import_entries ?? []).filter((e: any) => e.attached_invoice) : (data.invoices ?? [])).length} ${t("发票", "invoices")}`}</span>
+                {!isImport && <>
+                  <span className="sb-dot" />
+                  <span>{data.paid ? t("已付款", "Paid") : t("未付款", "Unpaid")}</span>
+                </>}
+              </div>
+              <div className="sb-doc-track">
+                <i style={{ width: `${(() => {
+                  const total = isImport ? (data.import_entries ?? []).filter((e: any) => e.attached_invoice).length : (data.invoices ?? []).length;
+                  if (!total) return data.doc_serial ? 100 : 18;
+                  if (isImport) return 100;
+                  return data.paid ? 100 : 45;
+                })()}%` }} />
+              </div>
+              {!isImport && (
+                <div className={`sb-doc-pay${data.paid ? " is-paid" : ""}`}>
+                  <span className="sb-doc-pay-state">
+                    {data.paid
+                      ? `✓ ${t("已付款", "Paid")}${data.paid_at ? ` · ${paidDateLabel(data.paid_at)}` : ""}`
+                      : `○ ${t("未付款", "Unpaid")}`}
+                  </span>
+                  <button
+                    className={`sb-doc-pay-btn${data.paid ? " unpay" : ""}`}
+                    onClick={() => requestPaidChange(!data.paid, { kind: "current" })}
+                    title={overwriteTarget ? t("立即更新保存的文档", "Updates the saved document immediately") : t("保存文档时一并保存", "Saved with the document")}
+                  >
+                    {data.paid ? t("标记未付款", "Mark unpaid") : t("标记已付款", "Mark paid")}
+                  </button>
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        {/* Live totals for the document being edited */}
-        <div className="sidebar-stats">
-          {isImport ? (
-            <>
-              <div className="stat-chip">
-                <span className="stat-n">{fmt(computed.import_grand_total)}</span>
-                <span className="stat-l">{t("总额 (金额+VAT)", "Grand Total (Amount+VAT)")}</span>
-              </div>
-              <div className="stat-chip">
-                <span className="stat-n orange">{fmt(computed.import_total_vat)}</span>
-                <span className="stat-l">{t("VAT 合计", "Total VAT")}</span>
-              </div>
-              <div className="stat-chip wide">
-                <span className="stat-n">{fmt(computed.import_total_wht)}</span>
-                <span className="stat-l">{t("WHT 合计", "Total WHT")}</span>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="stat-chip">
-                <span className={`stat-n${computed.c_9A < 0 ? " neg" : ""}`}>{fmt(computed.c_9A)}</span>
-                <span className="stat-l">{t("应付净额", "Net Payable")}</span>
-              </div>
-              <div className="stat-chip">
-                <span className={`stat-n orange${computed.total_deductions < 0 ? " neg" : ""}`}>{fmt(computed.total_deductions)}</span>
-                <span className="stat-l">{t("扣款合计", "Deductions")}</span>
-              </div>
-              <div className="stat-chip wide">
-                <span className={`stat-n${computed.c_10A < 0 ? " neg" : ""}`}>{fmt(computed.c_10A)}</span>
-                <span className="stat-l">{t("本期实付", "Current Paid")}</span>
-              </div>
-            </>
-          )}
-        </div>
+            <div className="sb-scroll">
+              <section className={`sb-acc${sidebarSections.document ? "" : " collapsed"}`}>
+                <button className="sb-acc-head" type="button" aria-expanded={!!sidebarSections.document} onClick={() => toggleSidebarSection("document")}>
+                  <span className="sb-acc-title">{t("文档", "Document")}</span>
+                  <span className="sb-acc-count">{isImport ? t("进口", "Import") : t("银行", "Bank")}</span>
+                  <IconChevronDown size={12} style={{ opacity: 0.7, transform: sidebarSections.document ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform .16s" }} />
+                </button>
+                {sidebarSections.document && (
+                  <div className="sb-acc-body">
+                    <div className="sb-seg">
+                      <button className={tab === "bank" ? "on" : ""} type="button" onClick={() => { setTab("bank"); updateField("doc_type", "bank"); }}>{t("银行", "Bank")}</button>
+                      <button className={tab === "import" ? "on" : ""} type="button" onClick={() => { setTab("import"); updateField("doc_type", "import"); }}>{t("进口", "Import")}</button>
+                    </div>
+                  </div>
+                )}
+              </section>
 
-        {/* Document type */}
-        <div className="sidebar-section-label">{t("文档", "Document")}</div>
-        <div className="sidebar-seg">
-          <button className={tab === "bank" ? "on" : ""} data-tip={sidebarCollapsed ? t("银行", "Bank") : undefined} onClick={() => { setTab("bank"); updateField("doc_type", "bank"); }}>
-            <span className="sb-tile"><IconBank size={15} /></span> <span className="seg-label">{t("银行", "Bank")}</span>
-          </button>
-          <button className={tab === "import" ? "on" : ""} data-tip={sidebarCollapsed ? t("进口", "Import") : undefined} onClick={() => { setTab("import"); updateField("doc_type", "import"); }}>
-            <span className="sb-tile"><IconTruck size={15} /></span> <span className="seg-label">{t("进口", "Import")}</span>
-          </button>
-        </div>
+              <section className={`sb-acc${sidebarSections.workspace ? "" : " collapsed"}`}>
+                <button className="sb-acc-head" type="button" aria-expanded={!!sidebarSections.workspace} onClick={() => toggleSidebarSection("workspace")}>
+                  <span className="sb-acc-title">{t("工作区", "Workspace")}</span>
+                  <span className="sb-acc-count">3</span>
+                  <IconChevronDown size={12} style={{ opacity: 0.7, transform: sidebarSections.workspace ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform .16s" }} />
+                </button>
+                {sidebarSections.workspace && (
+                  <div className="sb-acc-body">
+                    <button type="button" className={`sb-navitem${tab === "entries" ? " on" : ""}`} onClick={() => setTab("entries")}>
+                      <span className="sb-navtile"><IconList size={14} /></span>
+                      <span className="sb-navlabel">{t("日报分录", "Daily Entries")}</span>
+                      {deStats.total > 0 && <span className="sb-navbadge teal">{deStats.total}</span>}
+                    </button>
+                    <button type="button" className={`sb-navitem${tab === "suppliers" ? " on" : ""}`} onClick={() => setTab("suppliers")}>
+                      <span className="sb-navtile"><IconBuilding size={14} /></span>
+                      <span className="sb-navlabel">{t("供应商", "Suppliers")}</span>
+                      {supplierData.length > 0 && <span className="sb-navbadge">{supplierData.length}</span>}
+                    </button>
+                    <button type="button" className="sb-navitem" onClick={openPool}>
+                      <span className="sb-navtile"><IconLayers size={14} /></span>
+                      <span className="sb-navlabel">{t("发票池", "Invoice Pool")}</span>
+                      {availablePoolCount > 0 && <span className="sb-navbadge violet">{availablePoolCount}</span>}
+                    </button>
+                  </div>
+                )}
+              </section>
 
-        {/* Views */}
-        <div className="sidebar-section-label">{t("视图", "Views")}</div>
-        <button className={`navitem${tab === "entries" ? " active" : ""}`} data-tip={sidebarCollapsed ? t("日报分录", "Daily Entries") : undefined} onClick={() => setTab("entries")}>
-          <span className="sb-tile"><IconLedger size={15} /></span>
-          <span className="navlabel">{t("日报分录", "Daily Entries")}</span>
-          {deStats.total > 0 && <span className="navbadge">{deStats.total}</span>}
-        </button>
-        <button className={`navitem${tab === "suppliers" ? " active" : ""}`} data-tip={sidebarCollapsed ? t("供应商", "Suppliers") : undefined} onClick={() => setTab("suppliers")}>
-          <span className="sb-tile"><IconUsers size={15} /></span>
-          <span className="navlabel">{t("供应商", "Suppliers")}</span>
-          {supplierData.length > 0 && <span className="navbadge">{supplierData.length}</span>}
-        </button>
-        <button className="navitem" data-tip={sidebarCollapsed ? t("发票池", "Invoice Pool") : undefined} onClick={openPool}>
-          <span className="sb-tile"><IconLayers size={15} /></span>
-          <span className="navlabel">{t("发票池", "Invoice Pool")}</span>
-          {availablePoolCount > 0 && <span className="navbadge violet">{availablePoolCount}</span>}
-        </button>
-        <button className="eta-link" data-tip={sidebarCollapsed ? t("打开 ETA 门户", "Open ETA portal") : undefined} onClick={() => openUrl("https://invoicing.eta.gov.eg").catch(err => showAlert(`${t("无法打开浏览器", "Failed to open browser")}: ${err}`))}>
-          <IconExternal size={13} /> <span className="eta-text">{t("打开 ETA 门户", "Open ETA portal")}</span>
-        </button>
-        <div className="sidebar-account">
-          {authUser ? (
-            <>
-              <div className="acct-avatar" data-tip={authUser}>{authUser.charAt(0).toUpperCase()}</div>
-              <div className="acct-info">
-                <div className="acct-name">{(authUser || "").split("@")[0]}</div>
-                <div className="acct-status"><span className={`doc-dot${synced ? "" : " red"}`} />{synced ? t("已同步", "Synced") : t("未同步", "Not synced")}</div>
+              <section className={`sb-acc${sidebarSections.integrations ? "" : " collapsed"}`}>
+                <button className="sb-acc-head" type="button" aria-expanded={!!sidebarSections.integrations} onClick={() => toggleSidebarSection("integrations")}>
+                  <span className="sb-acc-title">{t("集成", "Integrations")}</span>
+                  <span className="sb-acc-count">1</span>
+                  <IconChevronDown size={12} style={{ opacity: 0.7, transform: sidebarSections.integrations ? "rotate(0deg)" : "rotate(-90deg)", transition: "transform .16s" }} />
+                </button>
+                {sidebarSections.integrations && (
+                  <div className="sb-acc-body">
+                    <button type="button" className="sb-navitem eta" onClick={() => openUrl("https://invoicing.eta.gov.eg").catch(err => showAlert(`${t("无法打开浏览器", "Failed to open browser")}: ${err}`))}>
+                      <span className="sb-navtile"><IconGlobe size={14} /></span>
+                      <span className="sb-navlabel">{t("ETA 门户", "ETA Portal")}</span>
+                      <IconExternal size={12} style={{ opacity: 0.55 }} />
+                    </button>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <div className="sb-bottom">
+              <div className="sb-account">
+                <button className="sb-avatar" data-tip={authUser || t("登录以同步", "Sign in to sync")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+                  {authUser ? authUser.charAt(0).toUpperCase() : "?"}
+                </button>
+                <div className="sb-acct-info">
+                  <div className="sb-acct-name">{authUser ? (authUser || "").split("@")[0] : t("未登录", "Not signed in")}</div>
+                  <div className="sb-acct-status"><span className={`sb-status-dot${synced ? "" : " red"}`} />{synced ? t("已同步", "Synced") : t("未同步", "Not synced")}</div>
+                </div>
+                <button className={`sb-acct-gear${tab === "settings" ? " active" : ""}`} data-tip={t("设置", "Settings")} aria-label={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+                  <IconSettings size={14} />
+                </button>
               </div>
-              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} data-tip={t("设置", "Settings")} aria-label={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
-                <IconSettings size={14} />
+              {!authUser && (
+                <button className="sb-signin-link" onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
+                  {t("登录以同步", "Sign in to sync")}
+                </button>
+              )}
+              <button className="sb-save-btn" onClick={saveSnapshot} data-tip={t("保存", "Save")}>
+                <IconSave size={14} color="#fff" /> <span>{t("保存文档", "Save Document")}</span>
               </button>
-            </>
-          ) : (
-            <>
-              <div className="acct-avatar locked" data-tip={t("登录以同步", "Sign in to sync")}>🔒</div>
-              <div className="acct-info">
-                <div className="acct-name">{t("登录以同步", "Sign in to sync")}</div>
-                <div className="acct-status">{t("跨设备共享快照数据", "Share snapshots across devices")}</div>
+              <div className="sb-actions">
+                <button className="sb-act" type="button" onClick={newSession} data-tip={t("新会话", "New Session")}>
+                  <IconPlus size={14} /><span>{t("新建", "New")}</span>
+                </button>
+                <button className="sb-act" type="button" onClick={showHistoryModal} data-tip={t("历史记录", "History")}>
+                  <IconHistory size={14} /><span>{t("历史", "History")}</span>
+                </button>
+                <button className="sb-act" type="button" onClick={importPdf} data-tip={t("上传PDF (OCR)", "Upload PDF (OCR)")}>
+                  <IconScan size={14} /><span>{t("OCR", "OCR")}</span>
+                </button>
+                <button className="sb-act" type="button" onClick={exportExcel} data-tip={t("导出结算报告", "Export Settlement Report")}>
+                  <IconDownload size={14} /><span>{t("导出", "Export")}</span>
+                </button>
               </div>
-              <button className={`acct-gear${tab === "settings" ? " active" : ""}`} data-tip={t("设置", "Settings")} aria-label={t("设置", "Settings")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
-                <IconSettings size={14} />
-              </button>
-            </>
-          )}
-          {!authUser && (
-            <button className="acct-signin acct-login-link" onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
-              {t("登录", "Sign In")}
-            </button>
-          )}
-        </div>
-        <div className="sidebar-actions">
-          <button className="action-primary" onClick={saveSnapshot} data-tip={t("保存", "Save")}>
-            <IconSave color="#fff" /> <span className="action-label">{t("保存", "Save")}</span>
-          </button>
-          <div className="action-row">
-            <button className="action-btn" onClick={newSession} data-tip={t("新会话", "New Session")}>
-              <span className="sb-tile"><IconNewSession size={14} /></span> <span className="action-text">{t("新建", "New")}</span>
-            </button>
-            <button className="action-btn" onClick={showHistoryModal} data-tip={t("历史记录", "History")}>
-              <span className="sb-tile"><IconHistory size={14} /></span> <span className="action-text">{t("历史", "History")}</span>
-            </button>
-            <button className="action-btn" onClick={importPdf} data-tip={t("上传PDF (OCR)", "Upload PDF (OCR)")}>
-              <span className="sb-tile"><IconUpload size={14} /></span> <span className="action-text">{t("OCR", "OCR")}</span>
-            </button>
-            <button className="action-btn export-trigger" onClick={exportExcel} data-tip={t("导出结算报告", "Export Settlement Report")} title={t("导出结算报告", "Export Settlement Report")}>
-              <span className="sb-tile"><IconExport size={14} /></span> <span className="action-text">{t("导出", "Export")}</span>
-            </button>
-          </div>
-        </div>
+            </div>
+          </>
+        )}
       </aside>
       <main className="content" ref={contentRef}>
         <div className="tab-view" key={tab}>
@@ -9037,6 +9281,92 @@ function App() {
                 const ok = await saveSnapshot();
                 if (ok) { setPendingAction(null); run(); }
               }}>{t("保存并继续", "Save & continue")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {quickSearchOpen && (
+        <div className="qs-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) closeQuickSearch(); }}>
+          <div className="qs-palette" role="dialog" aria-label={t("快速搜索", "Quick search")}>
+            <div className="qs-input-row">
+              <IconSearch size={18} />
+              <input
+                ref={quickSearchInputRef}
+                className="qs-input"
+                type="text"
+                value={quickSearchQuery}
+                onChange={(e) => { setQuickSearchQuery(e.target.value); setQuickSearchIndex(0); }}
+                placeholder={t("搜索发票、供应商、文档…", "Search invoices, suppliers, documents…")}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <button className="qs-esc" type="button" onClick={closeQuickSearch}><kbd>Esc</kbd></button>
+            </div>
+            <div className="qs-filters" role="tablist" aria-label={t("结果类型", "Result types")}>
+              {([
+                ["all", t("全部", "All")],
+                ["doc", t("文档", "Documents")],
+                ["supplier", t("供应商", "Suppliers")],
+                ["pool", t("发票池", "Pool")],
+                ["page", t("页面", "Pages")],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`qs-filter${quickSearchFilter === key ? " on" : ""}`}
+                  onClick={() => { setQuickSearchFilter(key); setQuickSearchIndex(0); }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="qs-results">
+              {filteredQuickSearch.length === 0 ? (
+                <div className="qs-empty">
+                  <div className="qs-empty-icon"><IconSearch size={18} /></div>
+                  <b>{quickSearchQuery.trim() ? t(`未找到 “${quickSearchQuery}”`, `No matches for "${quickSearchQuery}"`) : t("输入以搜索", "Type to search")}</b>
+                  <span>{t("试试单据号、供应商名称或页面标题。", "Try a serial, supplier name, or page title.")}</span>
+                </div>
+              ) : (() => {
+                const groups: Array<{ name: string; items: typeof filteredQuickSearch }> = [];
+                for (const item of filteredQuickSearch) {
+                  const last = groups[groups.length - 1];
+                  if (!last || last.name !== item.group) groups.push({ name: item.group, items: [item] });
+                  else last.items.push(item);
+                }
+                let idx = -1;
+                return groups.map((g) => (
+                  <div className="qs-group" key={g.name}>
+                    <div className="qs-group-head">{g.name}</div>
+                    {g.items.map((item) => {
+                      idx += 1;
+                      const itemIndex = idx;
+                      const Icon = item.icon;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          className={`qs-item${itemIndex === quickSearchIndex ? " sel" : ""}`}
+                          onMouseEnter={() => setQuickSearchIndex(itemIndex)}
+                          onClick={() => { item.action(); closeQuickSearch(); }}
+                        >
+                          <span className={`qs-item-icon ${item.tone}`}><Icon size={15} /></span>
+                          <span className="qs-item-main">
+                            <span className="qs-item-title">{item.title}</span>
+                            <span className="qs-item-sub">{item.sub}</span>
+                          </span>
+                          <span className={`qs-item-badge ${item.badgeTone}`}>{item.badge}</span>
+                          {itemIndex === quickSearchIndex && <span className="qs-item-enter">↵</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ));
+              })()}
+            </div>
+            <div className="qs-foot">
+              <div className="qs-keys"><kbd>↑</kbd><kbd>↓</kbd> {t("导航", "navigate")} <kbd>↵</kbd> {t("打开", "open")} <kbd>/</kbd> {t("搜索", "search")}</div>
+              <div className="qs-status">{historyList.length} {t("份文档", "docs")} · {supplierData.length} {t("家供应商", "suppliers")} · {poolList.length} {t("条发票池", "pool items")}</div>
             </div>
           </div>
         </div>
