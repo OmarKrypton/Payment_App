@@ -1796,6 +1796,29 @@ mod pool_supersede_tests {
     }
 
     #[test]
+    fn referenced_credit_note_from_a_different_seller_does_not_cancel() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let mut inv = sample_seller("INV-1", "UUID-INV-1", "Valid", "111");
+        inv.grand_total = 1000.0;
+        add_to_pool(&conn, &inv, "<x/>", "inv.xml").unwrap();
+
+        // Same total, same reference, but issued by a different supplier:
+        // it must not cancel (or reduce) the invoice.
+        let mut cn = sample_seller("CN-1", "UUID-CN-1", "Valid", "222");
+        cn.invoice_type_code = "C".to_string();
+        cn.grand_total = 1000.0;
+        cn.references = vec!["UUID-INV-1".to_string()];
+        add_to_pool(&conn, &cn, "<x/>", "cn.xml").unwrap();
+
+        assert!(!credit_cancellations(&conn).unwrap().contains_key("UUID-INV-1"));
+        let summary = list_pool_summary(&conn).unwrap();
+        let inv_row = summary.iter().find(|r| r.uuid == "UUID-INV-1").unwrap();
+        assert!(!inv_row.cancelled);
+    }
+
+    #[test]
     fn no_reference_credit_note_matches_uniquely_by_amount() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
