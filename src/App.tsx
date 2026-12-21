@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo, useRef, memo } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, memo, type Dispatch, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -407,6 +407,51 @@ const docAppliedWht = (p: any): boolean => {
 const importEntryAppliedWht = (e: any): boolean =>
   !e?.free_wht && (parseFloat(String(e?.wht_rate || "0").replace('%', '')) || 0) > 0;
 
+// Normalise a WHT rate for display: "1", "1%", " 1 % " -> "1%"; 0/blank -> "".
+const positiveWhtRate = (rate: any): string => {
+  const raw = String(rate ?? "").trim();
+  const pct = parseFloat(raw.replace('%', '')) || 0;
+  if (pct <= 0) return "";
+  return raw.includes('%') ? raw : `${pct}%`;
+};
+const summarizeWhtRates = (rates: string[]): string => {
+  const uniq = Array.from(new Set(rates.filter(Boolean)));
+  if (uniq.length === 0) return "";
+  return uniq.length === 1 ? uniq[0] : "Multi";
+};
+// Effective WHT rate(s) for a bank document: declared rate, manual rate rows,
+// or (for older/manual invoices) the rate implied by the invoice WHT amounts.
+const bankDocWhtRates = (p: any): string[] => {
+  if (p?.wht_manual && Array.isArray(p.wht_rows)) {
+    const rows = p.wht_rows.map((r: any) => positiveWhtRate(r?.rate)).filter(Boolean);
+    if (rows.length) return Array.from(new Set(rows));
+  }
+  if (p?.wht_manual_amount) return [];
+  const declared = positiveWhtRate(p?.wht_rate);
+  if (declared) return [declared];
+  let net = 0;
+  let wht = 0;
+  for (const inv of (p?.invoices || [])) {
+    net += parseFloat(String(inv?.amount || "0").replace(/,/g, "")) || 0;
+    wht += parseFloat(String(inv?.wht || "0").replace(/,/g, "")) || 0;
+  }
+  if (wht > 0.005 && net > 0) {
+    const pct = Math.round((wht / net) * 10000) / 100;
+    return [`${pct}%`];
+  }
+  return [];
+};
+const bankDocWhtRateLabel = (p: any): string => {
+  if (p?.wht_manual) {
+    const rows = bankDocWhtRates(p);
+    return rows.length ? summarizeWhtRates(rows) : "0%";
+  }
+  if (p?.wht_manual_amount) return "Manual";
+  const rates = bankDocWhtRates(p);
+  if (rates.length) return summarizeWhtRates(rates);
+  return p?.wht_rate ? String(p.wht_rate) : "—";
+};
+
 const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
   type Acc = {
     name: string;
@@ -491,7 +536,7 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
       created_at: h.created_at || "",
       final_decision: p.final_decision || "",
       vatRate: p.vat_manual ? "Multi" : (p.vat_rate || "—"),
-      whtRate: p.wht_manual ? "Multi" : p.wht_manual_amount ? "Manual" : (p.wht_rate || "—"),
+      whtRate: isImport ? (p.wht_rate || "—") : bankDocWhtRateLabel(p),
     };
     if (isImport) {
       (p.import_entries || []).forEach((e: any) => {
@@ -504,7 +549,16 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
         const fromField = attached ? String(e.seller_tax_id || "").trim() : "";
         const taxId = (fromName || fromField).trim();
         if (!taxId) return;
-        upsert(taxId, docRef, "", poolEntryFor(taxId)?.name || "", e.service_name || "");
+        const entryTax = (x: any) => {
+          const fromName = extractTaxIdFromName(x.service_name || "");
+          const attached = !!(x.attached_invoice || x.attached_uuid);
+          const fromField = attached ? String(x.seller_tax_id || "").trim() : "";
+          return taxIdDigits(fromName || fromField);
+        };
+        const docEntries = (p.import_entries || []).filter((x: any) => entryTax(x) === taxIdDigits(taxId));
+        const entryRates = docEntries.filter((x: any) => !x.free_wht).map((x: any) => positiveWhtRate(x.wht_rate)).filter(Boolean);
+        const importWhtRate = summarizeWhtRates(entryRates) || (docEntries.length > 0 ? "0%" : "—");
+        upsert(taxId, { ...docRef, whtRate: importWhtRate }, "", poolEntryFor(taxId)?.name || "", e.service_name || "");
         const a = acc.get(taxId)!;
         if (e.free_wht) a.whtCert = true;
         if (importEntryAppliedWht(e)) a.whtApplied = true;
@@ -543,11 +597,10 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
         const docWht = docAppliedWht(p);
         if (docCert && !docWht) a.whtCert = true;
         if (docWht) a.whtApplied = true;
-        if (hasInvoices(taxId)) {
-          bumpWht(a, p.wht_rate || "0%");
-        } else {
+        const bankRates = bankDocWhtRates(p);
+        for (const rate of bankRates) bumpWht(a, rate);
+        if (!hasInvoices(taxId)) {
           bumpVat(a, p.vat_rate || "0%", vatItemKind(p.invoices?.[0]?.company_name || ""));
-          bumpWht(a, p.wht_rate || "0%");
         }
       }
     }
@@ -1332,6 +1385,375 @@ const QuickSearchPalette = memo(function QuickSearchPalette({
   );
 });
 
+type SuppliersTabApi = {
+  removeManualSupplier: (taxId: string) => void | Promise<void>;
+  markSupplierFreeZone: (taxId: string, name: string) => void | Promise<void>;
+  saveSupplierEditor: () => void | Promise<void>;
+  saveCertEditor: () => void | Promise<void>;
+  showHistoryModal: () => void;
+  openDocumentBySerial: (serial: string) => void | Promise<void>;
+};
+
+const SuppliersTab = memo(function SuppliersTab({
+  t, supplierData, suppliersLoading, supplierSearch, setSupplierSearch, supplierFilter, setSupplierFilter,
+  supplierVisible, setSupplierVisible, whtCerts, hiddenButtons, vatPopover, setVatPopover,
+  supplierEditor, setSupplierEditor, certEditor, setCertEditor, api,
+}: {
+  t: (zh: string, en: string) => string;
+  supplierData: SupplierInfo[];
+  suppliersLoading: boolean;
+  supplierSearch: string;
+  setSupplierSearch: (v: string) => void;
+  supplierFilter: "all" | "wht-free" | "withholding" | "renew" | "free-zone";
+  setSupplierFilter: (v: "all" | "wht-free" | "withholding" | "renew" | "free-zone") => void;
+  supplierVisible: number;
+  setSupplierVisible: Dispatch<SetStateAction<number>>;
+  whtCerts: Record<string, { valid_until: string; supplier_name?: string }>;
+  hiddenButtons: HiddenButtons;
+  vatPopover: { taxId: string; rate: string; items: { kind: string; count: number }[] } | null;
+  setVatPopover: Dispatch<SetStateAction<{ taxId: string; rate: string; items: { kind: string; count: number }[] } | null>>;
+  supplierEditor: { taxId: string; name: string; lockTaxId?: boolean } | null;
+  setSupplierEditor: Dispatch<SetStateAction<{ taxId: string; name: string; lockTaxId?: boolean } | null>>;
+  certEditor: { taxId: string; name: string; validUntil: string } | null;
+  setCertEditor: Dispatch<SetStateAction<{ taxId: string; name: string; validUntil: string } | null>>;
+  api: { current: SuppliersTabApi };
+}) {
+  const certStatus = (taxId: string): { level: "valid" | "soon" | "expired" | "missing"; validUntil: string } => {
+    const c = whtCerts[taxId];
+    if (!c || !c.valid_until) return { level: "missing", validUntil: "" };
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const exp = new Date(`${c.valid_until}T23:59:59`);
+    const days = Math.ceil((exp.getTime() - today.getTime()) / 86400000);
+    if (days < 0) return { level: "expired", validUntil: c.valid_until };
+    if (days <= 30) return { level: "soon", validUntil: c.valid_until };
+    return { level: "valid", validUntil: c.valid_until };
+  };
+  const FREE_ZONE_DATE = "9999-12-31";
+  const isFreeZoneTaxId = (taxId: string): boolean =>
+    String(whtCerts[(taxId || "").trim()]?.valid_until || "") === FREE_ZONE_DATE;
+  const supplierIsWhtFree = (s: { taxId: string; whtCert: boolean; docCount: number; whtApplied: boolean }): boolean => {
+    const cert = whtCerts[s.taxId];
+    if (cert && certStatus(s.taxId).level !== "expired") return true;
+    return s.whtCert || (s.docCount > 0 && !s.whtApplied);
+  };
+  const openCertEditor = (taxId: string, name: string) => {
+    const existing = whtCerts[taxId]?.valid_until;
+    const defaultDate = `${new Date().getFullYear()}-12-31`;
+    setCertEditor({ taxId, name, validUntil: existing || defaultDate });
+  };
+    const q = supplierSearch.trim().toLowerCase();
+    const needsCertRenew = (s: SupplierInfo): boolean => {
+      if (!s.whtCert && !whtCerts[s.taxId]) return false;
+      const lvl = certStatus(s.taxId).level;
+      return lvl === "expired" || lvl === "missing";
+    };
+    const certLevelPriority = (s: SupplierInfo): number => {
+      if (!s.name && !s.poolName) return 3; // unnamed suppliers need attention first
+      if (!s.whtCert && !whtCerts[s.taxId]) return 0;
+      const lvl = certStatus(s.taxId).level;
+      return lvl === "expired" || lvl === "missing" ? 2 : lvl === "soon" ? 1 : 0;
+    };
+    const filtered = supplierData
+      .filter((s) => {
+        if (supplierFilter === "wht-free" && !supplierIsWhtFree(s)) return false;
+        if (supplierFilter === "withholding" && (supplierIsWhtFree(s) || !s.whtRate)) return false;
+        if (supplierFilter === "renew" && !needsCertRenew(s)) return false;
+        if (supplierFilter === "free-zone" && !isFreeZoneTaxId(s.taxId)) return false;
+        if (!q) return true;
+        if (s.taxId.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || s.poolName.toLowerCase().includes(q)) return true;
+        // Also match by VAT item type (raw kind or its localized label).
+        return s.vat.some(row => row.allKinds.some(({ kind }) =>
+          kind.toLowerCase().includes(q) || vatKindLabel(kind, t).toLowerCase().includes(q)
+        ));
+      })
+      .sort((a, b) => certLevelPriority(b) - certLevelPriority(a));
+
+    const deco = (d: string) => d === "approve" ? "var(--green)" : d === "conditional" ? "var(--orange)" : d === "reject" ? "var(--red)" : "";
+    const badgeColor = (s: SupplierInfo): { b: string; f: string } => {
+      const tax = s.taxId;
+      let h = 0;
+      for (let i = 0; i < tax.length; i++) h = (h * 31 + tax.charCodeAt(i)) | 0;
+      const hue = Math.abs(h) % 360;
+      return { b: `hsl(${hue} 22% 96%)`, f: `hsl(${hue} 45% 42%)` };
+    };
+
+    const totalDocs = supplierData.reduce((n, s) => n + s.docCount, 0);
+    const whtFreeCount = supplierData.filter((s) => supplierIsWhtFree(s)).length;
+    const withholdingCount = supplierData.filter((s) => !supplierIsWhtFree(s) && (s.whtRate || s.whtApplied)).length;
+    const certsToRenew = supplierData.filter(needsCertRenew).length;
+    const freeZoneCount = supplierData.filter((s) => isFreeZoneTaxId(s.taxId)).length;
+    const unknownCount = supplierData.filter(s => !s.name && !s.poolName).length;
+
+    return (
+      <div className="suppliers-tab">
+        <div className="card suppliers-header">
+          <div className="suppliers-title-row">
+            <div className="suppliers-glyph"><IconUsers size={20} /></div>
+            <div className="suppliers-title-text">
+              <h2>{t("供应商概览", "Suppliers Overview")}</h2>
+              <p className="suppliers-tagline">{t("各供应商的税率情况与 WHT 状态，来自已保存文档和发票池", "VAT by item type and WHT status per supplier, derived from saved documents and the invoice pool")}</p>
+            </div>
+          </div>
+          <div className="suppliers-stats">
+            <button type="button" className={`supplier-stat${supplierFilter === "all" ? " active" : ""}`} onClick={() => setSupplierFilter("all")}>{supplierData.length} {t("供应商", "Suppliers")}</button>
+            <button type="button" className="supplier-stat" onClick={api.current.showHistoryModal}>{totalDocs} {t("文档", "docs")}</button>
+            {whtFreeCount > 0 && <button type="button" className={`supplier-stat ok${supplierFilter === "wht-free" ? " active" : ""}`} onClick={() => setSupplierFilter("wht-free")}>{whtFreeCount} {t("WHT 免税", "WHT-free")}</button>}
+            {withholdingCount > 0 && <button type="button" className={`supplier-stat warn${supplierFilter === "withholding" ? " active" : ""}`} onClick={() => setSupplierFilter("withholding")}>{withholdingCount} {t("正在预扣", "withholding")}</button>}
+            {certsToRenew > 0 && <button type="button" className={`supplier-stat bad${supplierFilter === "renew" ? " active" : ""}`} onClick={() => setSupplierFilter("renew")}>{certsToRenew} {t("免税证明待更新", "cert(s) to renew")}</button>}
+            {freeZoneCount > 0 && <button type="button" className={`supplier-stat free${supplierFilter === "free-zone" ? " active" : ""}`} onClick={() => setSupplierFilter("free-zone")}>{freeZoneCount} {t("自由区", "Free zone")}</button>}
+            {unknownCount > 0 && <span className="supplier-stat warn">{unknownCount} {t("未命名", "unnamed")}</span>}
+          </div>
+        </div>
+
+        <div className="suppliers-toolbar">
+          <div className="suppliers-search">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></svg>
+            <input
+              className="field-input"
+              placeholder={t("搜索税号或公司名称...", "Search tax ID or company name...")}
+              value={supplierSearch}
+              onChange={e => setSupplierSearch(e.target.value)}
+            />
+          </div>
+          <button className="hc-btn pri" onClick={() => setSupplierEditor({ taxId: "", name: "" })}>
+            + {t("添加供应商", "Add Supplier")}
+          </button>
+        </div>
+
+        {suppliersLoading ? (
+          <div className="history-empty">{t("加载中...", "Loading...")}</div>
+        ) : filtered.length === 0 ? (
+          <div className="history-empty">{t("没有供应商数据。请先保存文档并同步发票池。", "No supplier data. Save documents and sync the invoice pool first.")}</div>
+        ) : (
+          <div className="suppliers-list">
+            {filtered.slice(0, supplierVisible).map((s) => (
+              <div key={s.taxId} className="supplier-card">
+                <div className="supplier-card-head">
+                  <div className="supplier-glyph" style={{ background: badgeColor(s).b, color: badgeColor(s).f }}>
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M3 21h18" />
+                      <path d="M5 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16" />
+                      <path d="M15 9h2a2 2 0 0 1 2 2v10" />
+                      <path d="M9 7h2M9 11h2M9 15h2" />
+                    </svg>
+                  </div>
+                  <div className="supplier-identity">
+                    <strong>{s.name || s.poolName || t("未知供应商", "Unknown supplier")}</strong>
+                    <span className="supplier-taxid">{s.taxId}</span>
+                  </div>
+                  {!s.name && !s.poolName && (
+                    <button
+                      className="hc-btn"
+                      style={{ padding: '5px 12px', fontSize: 11, flexShrink: 0 }}
+                      onClick={() => setSupplierEditor({ taxId: s.taxId, name: "", lockTaxId: true })}
+                    >{t("命名", "Name")}</button>
+                  )}
+                  {s.docCount === 0 && (
+                    <button
+                      className="supplier-remove"
+                      title={t("删除供应商", "Remove supplier")}
+                      onClick={() => api.current.removeManualSupplier(s.taxId)}
+                    >✕</button>
+                  )}
+                </div>
+
+                <div className="supplier-body">
+                  <div className="supplier-section">
+                    <div className="supplier-section-title">{t("VAT 按项目类型", "VAT by item type")}</div>
+                    {s.vat.length === 0 ? (
+                      <div className="supplier-empty">{t("暂无 VAT 记录", "No VAT records")}</div>
+                    ) : (
+                      <div className="supplier-vat">
+                        {s.vat.map((row) => (
+                          <button
+                            type="button"
+                            className="supplier-vat-row"
+                            key={row.rate}
+                            onClick={() => setVatPopover(
+                              vatPopover && vatPopover.taxId === s.taxId && vatPopover.rate === row.rate
+                                ? null
+                                : { taxId: s.taxId, rate: row.rate, items: row.allKinds }
+                            )}
+                            title={t("点击查看全部项目", "Click to view all items")}
+                          >
+                            <span className="supplier-rate">{row.rate}</span>
+                            <span className="supplier-kinds">{row.kinds.map(k => vatKindLabel(k, t)).join(" · ")}</span>
+                            <span className="supplier-count">{row.count} {t("项", "lines")}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="supplier-section">
+                    <div className="supplier-section-title">{t("WHT 状态", "WHT status")}</div>
+                    {supplierIsWhtFree(s) ? (
+                      <div className="supplier-wht free">
+                        <span className="supplier-wht-dot" />
+                        <div>
+                          <strong>{isFreeZoneTaxId(s.taxId) ? t("自由区 — 永久免 WHT", "Free zone — permanent WHT exemption") : whtCerts[s.taxId] || s.whtCert ? t("已获 WHT 免税证明", "WHT-free certificate") : t("WHT 免税（未提供证明）", "WHT-free — no certificate")}</strong>
+                          <span className="supplier-wht-sub">
+                            {isFreeZoneTaxId(s.taxId) ? t("无需提供 WHT 证书", "No WHT certificate required.") : whtCerts[s.taxId]?.valid_until
+                              ? `${t("证明有效期至", "certificate valid until")} ${whtCerts[s.taxId].valid_until}`
+                              : s.whtCert
+                                ? t("证书来自已保存文档，请在下方登记有效期", "certificate recorded in a saved document — record its validity date below")
+                                : t("已保存文档未扣缴 WHT，请登记免税证明", "No WHT applied on saved documents; register a certificate.")}
+                          </span>
+                        </div>
+                      </div>
+                    ) : s.whtRate ? (
+                      <div className="supplier-wht warn">
+                        <span className="supplier-wht-dot" />
+                        <div>
+                          <strong>{t("按", "Withholding at ")}{s.whtRate}{t(" 预扣，无免税证明", " — no free-WHT certificate")}</strong>
+                          <span className="supplier-wht-sub">{s.whtDocs} {t("份文档实际扣缴了 WHT", " document(s) actually withheld WHT")}</span>
+                        </div>
+                      </div>
+                    ) : s.whtApplied ? (
+                      <div className="supplier-wht warn">
+                        <span className="supplier-wht-dot" />
+                        <div>
+                          <strong>{t("已扣缴 WHT（手动金额）", "WHT withheld (manual amount)")}</strong>
+                          <span className="supplier-wht-sub">{s.whtDocs} {t("份文档实际扣缴了 WHT", " document(s) actually withheld WHT")}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="supplier-wht neutral">
+                        <span className="supplier-wht-dot" />
+                        <div>
+                          <strong>{t("无 WHT 记录", "No WHT records")}</strong>
+                          <span className="supplier-wht-sub">{t("未保存任何预扣信息", "nothing withheld recorded yet")}</span>
+                        </div>
+                      </div>
+                    )}
+                    <div className="supplier-wht-actions">
+                    {!hiddenButtons.markFreeZone && !isFreeZoneTaxId(s.taxId) && (
+                      <button className="hc-btn" onClick={() => void api.current.markSupplierFreeZone(s.taxId, s.name || s.poolName)}>
+                        {t("标记自由区", "Mark free zone")}
+                      </button>
+                    )}
+                    {!supplierIsWhtFree(s) && !s.whtCert && !whtCerts[s.taxId] && (
+                      <button className="hc-btn" onClick={() => openCertEditor(s.taxId, s.name || s.poolName)}>
+                        {t("WHT 证明", "WHT certificate")}
+                      </button>
+                    )}
+                  </div>
+                  {!isFreeZoneTaxId(s.taxId) && (supplierIsWhtFree(s) || s.whtCert || whtCerts[s.taxId]) && (() => {
+                      const st = certStatus(s.taxId);
+                      const label = st.level === "valid" ? t("有效", "Valid")
+                        : st.level === "soon" ? t("即将到期", "Expiring soon")
+                        : st.level === "expired" ? t("已过期", "Expired")
+                        : t("未登记", "Not recorded");
+                      return (
+                        <div className={`supplier-cert ${st.level}`}>
+                          <div className="supplier-cert-main">
+                            <strong>{t("免税证明有效期", "Certificate validity")}</strong>
+                            <span className="supplier-cert-sub">
+                              {st.validUntil ? `${t("有效期至", "valid until")} ${st.validUntil}` : t("未登记有效期", "no validity date recorded")}
+                            </span>
+                          </div>
+                          <span className={`supplier-cert-badge ${st.level}`}>{label}</span>
+                          <button className="hc-btn" onClick={() => openCertEditor(s.taxId, s.name || s.poolName)}>{t("更新", "Update")}</button>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+              {s.docs.length > 0 && (
+                  <details className="supplier-docs">
+                    <summary>{t("已保存文档", "Saved documents")} ({s.docs.length})</summary>
+                    <div className="supplier-docs-list">
+                      {s.docs.map((d, i) => (
+                        <div key={`${d.id}-${i}`} className="supplier-doc-row">
+                          <span className="decision-dot" style={{ background: deco(d.final_decision) || 'var(--border)', flexShrink: 0 }} title={d.final_decision} />
+                          <span className="doc-type-chip">{d.doc_type === "import" ? t("进口", "Import") : t("银行", "Bank")}</span>
+                          <span className="supplier-doc-label" title={d.matchedVia ? `${t("匹配来源", "Matched via")}: ${d.matchedVia}` : d.label}>{d.label}</span>
+        <span className="supplier-doc-rates"><span className="supplier-doc-rate vat">VAT {d.vatRate || "—"}</span><span className="supplier-doc-rate wht">WHT {d.whtRate || "—"}</span></span>
+                          <span className="supplier-doc-date">{d.created_at}</span>
+                          <button className="hc-btn" onClick={() => api.current.openDocumentBySerial(d.label)}>{t("加载", "Load")}</button>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+              </div>
+            ))}
+            {filtered.length > supplierVisible && (
+              <button className="hc-btn suppliers-more" onClick={() => setSupplierVisible(v => v + 80)}>
+                {t("显示更多", "Show more")} ({supplierVisible}/{filtered.length})
+              </button>
+            )}
+          </div>
+        )}
+
+        {supplierEditor && (
+          <div className="modal-overlay" style={{position:'fixed'}} onClick={() => setSupplierEditor(null)}>
+            <div className="modal" style={{width:420}} onClick={e => e.stopPropagation()}>
+              <div className="modal-header">
+                <h3>{supplierEditor.lockTaxId ? t("命名供应商", "Name Supplier") : t("添加供应商", "Add Supplier")}</h3>
+                <button className="modal-close" onClick={() => setSupplierEditor(null)}>✕</button>
+              </div>
+              <div className="field">
+                <label className="field-label">{t("税号", "TAX ID")}</label>
+                <input
+                  className="field-input"
+                  value={supplierEditor.taxId}
+                  disabled={supplierEditor.lockTaxId}
+                  inputMode="numeric"
+                  onChange={e => setSupplierEditor({ ...supplierEditor, taxId: normalizeTaxIdInput(e.target.value) })}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">{t("名称", "Name")}</label>
+                <input
+                  className="field-input"
+                  value={supplierEditor.name}
+                  onChange={e => setSupplierEditor({ ...supplierEditor, name: e.target.value })}
+                />
+              </div>
+              <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
+                <button className="btn-load" onClick={() => setSupplierEditor(null)}>{t("取消", "Cancel")}</button>
+                <button className="btn-add" onClick={() => api.current.saveSupplierEditor()}>{t("保存", "Save")}</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {certEditor && (
+          <div className="modal-overlay" style={{position:'fixed'}} onClick={() => setCertEditor(null)}>
+            <div className="modal" style={{width:440}} onClick={e => e.stopPropagation()}>
+              <div className="modal-header">
+                <h3>{t("WHT 免税证明", "WHT-Free Certificate")}</h3>
+                <button className="modal-close" onClick={() => setCertEditor(null)}>✕</button>
+              </div>
+              <div className="field">
+                <label className="field-label">{t("供应商", "Supplier")}</label>
+                <div className="computed-value">{certEditor.name ? `${certEditor.name} · ` : ""}{certEditor.taxId}</div>
+              </div>
+              <div className="field">
+                <label className="field-label">{t("有效期至", "Valid until")}</label>
+                <input
+                  className="field-input"
+                  type="date"
+                  value={certEditor.validUntil}
+                  onChange={e => setCertEditor({ ...certEditor, validUntil: e.target.value })}
+                />
+              </div>
+              <div style={{fontSize:11,color:'var(--text-muted)',marginTop:2}}>
+                {t("免税证明每年年底失效，供应商续期后在此登记新的有效期。", "WHT-free certificates expire at year end; record the renewed validity date here.")}
+              </div>
+              <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
+                <button className="btn-load" onClick={() => setCertEditor(null)}>{t("取消", "Cancel")}</button>
+                <button className="btn-add" onClick={() => api.current.saveCertEditor()}>{t("保存", "Save")}</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+});
+
 function App() {
   const [tab, setTab] = useState<"bank" | "import" | "suppliers" | "entries" | "settings">("bank");
   const [lang, setLang] = useState<"zh" | "en">("en");
@@ -1819,17 +2241,31 @@ function App() {
   // Liquid-glass specular: track the pointer inside a dock chip so the highlight
   // follows the cursor (--mx/--my consumed by .bank-jump button::before).
   useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      const el = (e.target as HTMLElement)?.closest?.(
+    let frame = 0;
+    let pending: { x: number; y: number; target: EventTarget | null } | null = null;
+    const apply = () => {
+      frame = 0;
+      const p = pending;
+      pending = null;
+      if (!p) return;
+      const el = (p.target as HTMLElement | null)?.closest?.(
         ".bank-jump button, .sidebar :is(.navitem, .sidebar-seg button, .eta-link, .acct-btn, .acct-gear, .acct-setrow, .action-btn, .action-primary, .sidebar-toggle, .sidebar-export-dropdown button), .hc-btn, .history-modal .history-filters button, .history-modal .pool-seg button, .history-modal .pool-chip, .history-modal .fsel-btn, .history-modal .date-field, .modal .btn-add, .modal .btn-load, .modal .btn-approve, .modal .btn-reject, .modal .btn-delete, .modal .btn-danger, .suppliers-tab .supplier-vat-row, .suppliers-tab .supplier-stat"
       ) as HTMLElement | null;
       if (!el) return;
       const r = el.getBoundingClientRect();
-      el.style.setProperty("--mx", ((e.clientX - r.left) / r.width * 100) + "%");
-      el.style.setProperty("--my", ((e.clientY - r.top) / r.height * 100) + "%");
+      el.style.setProperty("--mx", ((p.x - r.left) / r.width * 100) + "%");
+      el.style.setProperty("--my", ((p.y - r.top) / r.height * 100) + "%");
+    };
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      pending = { x: e.clientX, y: e.clientY, target: e.target };
+      if (!frame) frame = requestAnimationFrame(apply);
     };
     document.addEventListener("pointermove", onMove, { passive: true });
-    return () => document.removeEventListener("pointermove", onMove);
+    return () => {
+      document.removeEventListener("pointermove", onMove);
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, []);
 
   // Naming the document: the serial becomes its identity/label. Typing one
@@ -3841,311 +4277,6 @@ function App() {
             )}
           </div>
         </div>
-      </div>
-    );
-  };
-
-  const SuppliersTab = () => {
-    const q = supplierSearch.trim().toLowerCase();
-    const needsCertRenew = (s: SupplierInfo): boolean => {
-      if (!s.whtCert && !whtCerts[s.taxId]) return false;
-      const lvl = certStatus(s.taxId).level;
-      return lvl === "expired" || lvl === "missing";
-    };
-    const certLevelPriority = (s: SupplierInfo): number => {
-      if (!s.name && !s.poolName) return 3; // unnamed suppliers need attention first
-      if (!s.whtCert && !whtCerts[s.taxId]) return 0;
-      const lvl = certStatus(s.taxId).level;
-      return lvl === "expired" || lvl === "missing" ? 2 : lvl === "soon" ? 1 : 0;
-    };
-    const filtered = supplierData
-      .filter((s) => {
-        if (supplierFilter === "wht-free" && !supplierIsWhtFree(s)) return false;
-        if (supplierFilter === "withholding" && (supplierIsWhtFree(s) || !s.whtRate)) return false;
-        if (supplierFilter === "renew" && !needsCertRenew(s)) return false;
-        if (supplierFilter === "free-zone" && !isFreeZoneTaxId(s.taxId)) return false;
-        if (!q) return true;
-        if (s.taxId.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || s.poolName.toLowerCase().includes(q)) return true;
-        // Also match by VAT item type (raw kind or its localized label).
-        return s.vat.some(row => row.allKinds.some(({ kind }) =>
-          kind.toLowerCase().includes(q) || vatKindLabel(kind, t).toLowerCase().includes(q)
-        ));
-      })
-      .sort((a, b) => certLevelPriority(b) - certLevelPriority(a));
-
-    const deco = (d: string) => d === "approve" ? "var(--green)" : d === "conditional" ? "var(--orange)" : d === "reject" ? "var(--red)" : "";
-    const badgeColor = (s: SupplierInfo): { b: string; f: string } => {
-      const tax = s.taxId;
-      let h = 0;
-      for (let i = 0; i < tax.length; i++) h = (h * 31 + tax.charCodeAt(i)) | 0;
-      const hue = Math.abs(h) % 360;
-      return { b: `hsl(${hue} 22% 96%)`, f: `hsl(${hue} 45% 42%)` };
-    };
-
-    const totalDocs = supplierData.reduce((n, s) => n + s.docCount, 0);
-    const whtFreeCount = supplierData.filter((s) => supplierIsWhtFree(s)).length;
-    const withholdingCount = supplierData.filter((s) => !supplierIsWhtFree(s) && s.whtRate).length;
-    const certsToRenew = supplierData.filter(needsCertRenew).length;
-    const freeZoneCount = supplierData.filter((s) => isFreeZoneTaxId(s.taxId)).length;
-    const unknownCount = supplierData.filter(s => !s.name && !s.poolName).length;
-
-    return (
-      <div className="suppliers-tab">
-        <div className="card suppliers-header">
-          <div className="suppliers-title-row">
-            <div className="suppliers-glyph"><IconUsers size={20} /></div>
-            <div className="suppliers-title-text">
-              <h2>{t("供应商概览", "Suppliers Overview")}</h2>
-              <p className="suppliers-tagline">{t("各供应商的税率情况与 WHT 状态，来自已保存文档和发票池", "VAT by item type and WHT status per supplier, derived from saved documents and the invoice pool")}</p>
-            </div>
-          </div>
-          <div className="suppliers-stats">
-            <button type="button" className={`supplier-stat${supplierFilter === "all" ? " active" : ""}`} onClick={() => setSupplierFilter("all")}>{supplierData.length} {t("供应商", "Suppliers")}</button>
-            <button type="button" className="supplier-stat" onClick={showHistoryModal}>{totalDocs} {t("文档", "docs")}</button>
-            {whtFreeCount > 0 && <button type="button" className={`supplier-stat ok${supplierFilter === "wht-free" ? " active" : ""}`} onClick={() => setSupplierFilter("wht-free")}>{whtFreeCount} {t("WHT 免税", "WHT-free")}</button>}
-            {withholdingCount > 0 && <button type="button" className={`supplier-stat warn${supplierFilter === "withholding" ? " active" : ""}`} onClick={() => setSupplierFilter("withholding")}>{withholdingCount} {t("正在预扣", "withholding")}</button>}
-            {certsToRenew > 0 && <button type="button" className={`supplier-stat bad${supplierFilter === "renew" ? " active" : ""}`} onClick={() => setSupplierFilter("renew")}>{certsToRenew} {t("免税证明待更新", "cert(s) to renew")}</button>}
-            {freeZoneCount > 0 && <button type="button" className={`supplier-stat free${supplierFilter === "free-zone" ? " active" : ""}`} onClick={() => setSupplierFilter("free-zone")}>{freeZoneCount} {t("自由区", "Free zone")}</button>}
-            {unknownCount > 0 && <span className="supplier-stat warn">{unknownCount} {t("未命名", "unnamed")}</span>}
-          </div>
-        </div>
-
-        <div className="suppliers-toolbar">
-          <div className="suppliers-search">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></svg>
-            <input
-              className="field-input"
-              placeholder={t("搜索税号或公司名称...", "Search tax ID or company name...")}
-              value={supplierSearch}
-              onChange={e => setSupplierSearch(e.target.value)}
-            />
-          </div>
-          <button className="hc-btn pri" onClick={() => setSupplierEditor({ taxId: "", name: "" })}>
-            + {t("添加供应商", "Add Supplier")}
-          </button>
-        </div>
-
-        {suppliersLoading ? (
-          <div className="history-empty">{t("加载中...", "Loading...")}</div>
-        ) : filtered.length === 0 ? (
-          <div className="history-empty">{t("没有供应商数据。请先保存文档并同步发票池。", "No supplier data. Save documents and sync the invoice pool first.")}</div>
-        ) : (
-          <div className="suppliers-list">
-            {filtered.slice(0, supplierVisible).map((s) => (
-              <div key={s.taxId} className="supplier-card">
-                <div className="supplier-card-head">
-                  <div className="supplier-glyph" style={{ background: badgeColor(s).b, color: badgeColor(s).f }}>
-                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M3 21h18" />
-                      <path d="M5 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16" />
-                      <path d="M15 9h2a2 2 0 0 1 2 2v10" />
-                      <path d="M9 7h2M9 11h2M9 15h2" />
-                    </svg>
-                  </div>
-                  <div className="supplier-identity">
-                    <strong>{s.name || s.poolName || t("未知供应商", "Unknown supplier")}</strong>
-                    <span className="supplier-taxid">{s.taxId}</span>
-                  </div>
-                  {!s.name && !s.poolName && (
-                    <button
-                      className="hc-btn"
-                      style={{ padding: '5px 12px', fontSize: 11, flexShrink: 0 }}
-                      onClick={() => setSupplierEditor({ taxId: s.taxId, name: "", lockTaxId: true })}
-                    >{t("命名", "Name")}</button>
-                  )}
-                  {s.docCount === 0 && (
-                    <button
-                      className="supplier-remove"
-                      title={t("删除供应商", "Remove supplier")}
-                      onClick={() => removeManualSupplier(s.taxId)}
-                    >✕</button>
-                  )}
-                </div>
-
-                <div className="supplier-body">
-                  <div className="supplier-section">
-                    <div className="supplier-section-title">{t("VAT 按项目类型", "VAT by item type")}</div>
-                    {s.vat.length === 0 ? (
-                      <div className="supplier-empty">{t("暂无 VAT 记录", "No VAT records")}</div>
-                    ) : (
-                      <div className="supplier-vat">
-                        {s.vat.map((row) => (
-                          <button
-                            type="button"
-                            className="supplier-vat-row"
-                            key={row.rate}
-                            onClick={() => setVatPopover(
-                              vatPopover && vatPopover.taxId === s.taxId && vatPopover.rate === row.rate
-                                ? null
-                                : { taxId: s.taxId, rate: row.rate, items: row.allKinds }
-                            )}
-                            title={t("点击查看全部项目", "Click to view all items")}
-                          >
-                            <span className="supplier-rate">{row.rate}</span>
-                            <span className="supplier-kinds">{row.kinds.map(k => vatKindLabel(k, t)).join(" · ")}</span>
-                            <span className="supplier-count">{row.count} {t("项", "lines")}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="supplier-section">
-                    <div className="supplier-section-title">{t("WHT 状态", "WHT status")}</div>
-                    {supplierIsWhtFree(s) ? (
-                      <div className="supplier-wht free">
-                        <span className="supplier-wht-dot" />
-                        <div>
-                          <strong>{isFreeZoneTaxId(s.taxId) ? t("自由区 — 永久免 WHT", "Free zone — permanent WHT exemption") : whtCerts[s.taxId] || s.whtCert ? t("已获 WHT 免税证明", "WHT-free certificate") : t("WHT 免税（未提供证明）", "WHT-free — no certificate")}</strong>
-                          <span className="supplier-wht-sub">
-                            {isFreeZoneTaxId(s.taxId) ? t("无需提供 WHT 证书", "No WHT certificate required.") : whtCerts[s.taxId]?.valid_until
-                              ? `${t("证明有效期至", "certificate valid until")} ${whtCerts[s.taxId].valid_until}`
-                              : s.whtCert
-                                ? t("证书来自已保存文档，请在下方登记有效期", "certificate recorded in a saved document — record its validity date below")
-                                : t("已保存文档未扣缴 WHT，请登记免税证明", "No WHT applied on saved documents; register a certificate.")}
-                          </span>
-                        </div>
-                      </div>
-                    ) : s.whtRate ? (
-                      <div className="supplier-wht warn">
-                        <span className="supplier-wht-dot" />
-                        <div>
-                          <strong>{t("按", "Withholding at ")}{s.whtRate}{t(" 预扣，无免税证明", " — no free-WHT certificate")}</strong>
-                          <span className="supplier-wht-sub">{s.whtDocs} {t("份文档实际扣缴了 WHT", " document(s) actually withheld WHT")}</span>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="supplier-wht neutral">
-                        <span className="supplier-wht-dot" />
-                        <div>
-                          <strong>{t("无 WHT 记录", "No WHT records")}</strong>
-                          <span className="supplier-wht-sub">{t("未保存任何预扣信息", "nothing withheld recorded yet")}</span>
-                        </div>
-                      </div>
-                    )}
-                    <div className="supplier-wht-actions">
-                    {!hiddenButtons.markFreeZone && !isFreeZoneTaxId(s.taxId) && (
-                      <button className="hc-btn" onClick={() => void markSupplierFreeZone(s.taxId, s.name || s.poolName)}>
-                        {t("标记自由区", "Mark free zone")}
-                      </button>
-                    )}
-                    {!supplierIsWhtFree(s) && !s.whtCert && !whtCerts[s.taxId] && (
-                      <button className="hc-btn" onClick={() => openCertEditor(s.taxId, s.name || s.poolName)}>
-                        {t("WHT 证明", "WHT certificate")}
-                      </button>
-                    )}
-                  </div>
-                  {!isFreeZoneTaxId(s.taxId) && (supplierIsWhtFree(s) || s.whtCert || whtCerts[s.taxId]) && (() => {
-                      const st = certStatus(s.taxId);
-                      const label = st.level === "valid" ? t("有效", "Valid")
-                        : st.level === "soon" ? t("即将到期", "Expiring soon")
-                        : st.level === "expired" ? t("已过期", "Expired")
-                        : t("未登记", "Not recorded");
-                      return (
-                        <div className={`supplier-cert ${st.level}`}>
-                          <div className="supplier-cert-main">
-                            <strong>{t("免税证明有效期", "Certificate validity")}</strong>
-                            <span className="supplier-cert-sub">
-                              {st.validUntil ? `${t("有效期至", "valid until")} ${st.validUntil}` : t("未登记有效期", "no validity date recorded")}
-                            </span>
-                          </div>
-                          <span className={`supplier-cert-badge ${st.level}`}>{label}</span>
-                          <button className="hc-btn" onClick={() => openCertEditor(s.taxId, s.name || s.poolName)}>{t("更新", "Update")}</button>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
-              {s.docs.length > 0 && (
-                  <details className="supplier-docs">
-                    <summary>{t("已保存文档", "Saved documents")} ({s.docs.length})</summary>
-                    <div className="supplier-docs-list">
-                      {s.docs.map((d, i) => (
-                        <div key={`${d.id}-${i}`} className="supplier-doc-row">
-                          <span className="decision-dot" style={{ background: deco(d.final_decision) || 'var(--border)', flexShrink: 0 }} title={d.final_decision} />
-                          <span className="doc-type-chip">{d.doc_type === "import" ? t("进口", "Import") : t("银行", "Bank")}</span>
-                          <span className="supplier-doc-label" title={d.matchedVia ? `${t("匹配来源", "Matched via")}: ${d.matchedVia}` : d.label}>{d.label}</span>
-        <span className="supplier-doc-rates"><span className="supplier-doc-rate vat">VAT {d.vatRate || "—"}</span><span className="supplier-doc-rate wht">WHT {d.whtRate || "—"}</span></span>
-                          <span className="supplier-doc-date">{d.created_at}</span>
-                          <button className="hc-btn" onClick={() => openDocumentBySerial(d.label)}>{t("加载", "Load")}</button>
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
-              </div>
-            ))}
-            {filtered.length > supplierVisible && (
-              <button className="hc-btn suppliers-more" onClick={() => setSupplierVisible(v => v + 80)}>
-                {t("显示更多", "Show more")} ({supplierVisible}/{filtered.length})
-              </button>
-            )}
-          </div>
-        )}
-
-        {supplierEditor && (
-          <div className="modal-overlay" style={{position:'fixed'}} onClick={() => setSupplierEditor(null)}>
-            <div className="modal" style={{width:420}} onClick={e => e.stopPropagation()}>
-              <div className="modal-header">
-                <h3>{supplierEditor.lockTaxId ? t("命名供应商", "Name Supplier") : t("添加供应商", "Add Supplier")}</h3>
-                <button className="modal-close" onClick={() => setSupplierEditor(null)}>✕</button>
-              </div>
-              <div className="field">
-                <label className="field-label">{t("税号", "TAX ID")}</label>
-                <input
-                  className="field-input"
-                  value={supplierEditor.taxId}
-                  disabled={supplierEditor.lockTaxId}
-                  inputMode="numeric"
-                  onChange={e => setSupplierEditor({ ...supplierEditor, taxId: normalizeTaxIdInput(e.target.value) })}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">{t("名称", "Name")}</label>
-                <input
-                  className="field-input"
-                  value={supplierEditor.name}
-                  onChange={e => setSupplierEditor({ ...supplierEditor, name: e.target.value })}
-                />
-              </div>
-              <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
-                <button className="btn-load" onClick={() => setSupplierEditor(null)}>{t("取消", "Cancel")}</button>
-                <button className="btn-add" onClick={saveSupplierEditor}>{t("保存", "Save")}</button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {certEditor && (
-          <div className="modal-overlay" style={{position:'fixed'}} onClick={() => setCertEditor(null)}>
-            <div className="modal" style={{width:440}} onClick={e => e.stopPropagation()}>
-              <div className="modal-header">
-                <h3>{t("WHT 免税证明", "WHT-Free Certificate")}</h3>
-                <button className="modal-close" onClick={() => setCertEditor(null)}>✕</button>
-              </div>
-              <div className="field">
-                <label className="field-label">{t("供应商", "Supplier")}</label>
-                <div className="computed-value">{certEditor.name ? `${certEditor.name} · ` : ""}{certEditor.taxId}</div>
-              </div>
-              <div className="field">
-                <label className="field-label">{t("有效期至", "Valid until")}</label>
-                <input
-                  className="field-input"
-                  type="date"
-                  value={certEditor.validUntil}
-                  onChange={e => setCertEditor({ ...certEditor, validUntil: e.target.value })}
-                />
-              </div>
-              <div style={{fontSize:11,color:'var(--text-muted)',marginTop:2}}>
-                {t("免税证明每年年底失效，供应商续期后在此登记新的有效期。", "WHT-free certificates expire at year end; record the renewed validity date here.")}
-              </div>
-              <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
-                <button className="btn-load" onClick={() => setCertEditor(null)}>{t("取消", "Cancel")}</button>
-                <button className="btn-add" onClick={saveCertEditor}>{t("保存", "Save")}</button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     );
   };
@@ -6388,36 +6519,33 @@ function App() {
     }
   }, [dbReady, historyList.length, savedDocsIndex.length, supplierData.length, poolList.length, deStats.total, deLimit]);
 
-  // Background warm-up after first paint so startup stays responsive.
+  // Background warm-up after first paint so startup stays responsive. Defer to
+  // an idle slot: the first interaction should never compete with remote
+  // queries and snapshot parsing.
   const warmedDataRef = useRef(false);
   useEffect(() => {
     if (!dbReady || warmedDataRef.current) return;
     warmedDataRef.current = true;
-    const id = setTimeout(() => warmDataSources(), 1200);
-    return () => clearTimeout(id);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const run = () => { if (!cancelled) warmDataSources(); };
+    const idle = (window as any).requestIdleCallback as undefined | ((cb: () => void, opts?: { timeout: number }) => number);
+    let idleId: number | null = null;
+    if (idle) idleId = idle(run, { timeout: 4000 });
+    else timer = setTimeout(run, 2500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      const cancelIdle = (window as any).cancelIdleCallback as undefined | ((id: number) => void);
+      if (idleId != null && cancelIdle) cancelIdle(idleId);
+    };
   }, [dbReady, warmDataSources]);
-
-  const defaultCertDate = () => `${new Date().getFullYear()}-12-31`;
-
-  const certStatus = (taxId: string): { level: "valid" | "soon" | "expired" | "missing"; validUntil: string } => {
-    const c = whtCerts[taxId];
-    if (!c || !c.valid_until) return { level: "missing", validUntil: "" };
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const exp = new Date(`${c.valid_until}T23:59:59`);
-    const days = Math.ceil((exp.getTime() - today.getTime()) / 86400000);
-    if (days < 0) return { level: "expired", validUntil: c.valid_until };
-    if (days <= 30) return { level: "soon", validUntil: c.valid_until };
-    return { level: "valid", validUntil: c.valid_until };
-  };
 
   // Effective WHT-free status. A certificate recorded in the registry is
   // authoritative: if it is on file (and not expired) the supplier is WHT-free —
   // even if WHT was withheld in past documents. Only when there is no registry
   // entry do we fall back to the document-derived flag.
   const FREE_ZONE_DATE = "9999-12-31";
-  const isFreeZoneTaxId = (taxId: string): boolean =>
-    String(whtCerts[(taxId || "").trim()]?.valid_until || "") === FREE_ZONE_DATE;
   const markSupplierFreeZone = async (taxId: string, name: string) => {
     const tx = (taxId || "").trim();
     if (!tx) return;
@@ -6437,17 +6565,6 @@ function App() {
       }
     }
   };
-  const supplierIsWhtFree = (s: { taxId: string; whtCert: boolean; docCount: number; whtApplied: boolean }): boolean => {
-    const cert = whtCerts[s.taxId];
-    if (cert && certStatus(s.taxId).level !== "expired") return true;
-    return s.whtCert || (s.docCount > 0 && !s.whtApplied);
-  };
-
-  const openCertEditor = (taxId: string, name: string) => {
-    const existing = whtCerts[taxId]?.valid_until;
-    setCertEditor({ taxId, name, validUntil: existing || defaultCertDate() });
-  };
-
   const saveCertEditor = async () => {
     const ed = certEditor;
     if (!ed) return;
@@ -8055,6 +8172,18 @@ function App() {
     loadHistoryList(historySearch);
   };
 
+  // Latest Suppliers actions for the memoized tab (stable ref, so handlers do
+  // not invalidate the memo on every parent render).
+  const suppliersApiRef = useRef<SuppliersTabApi>(null as any);
+  suppliersApiRef.current = {
+    removeManualSupplier,
+    markSupplierFreeZone,
+    saveSupplierEditor,
+    saveCertEditor,
+    showHistoryModal,
+    openDocumentBySerial,
+  };
+
   return (
     <div className="app">
       {showSplash && (
@@ -8357,7 +8486,26 @@ function App() {
             {AuditNotesDecisionCard()}
           </>
         ) : tab === "suppliers" ? (
-          SuppliersTab()
+          <SuppliersTab
+            t={t}
+            supplierData={supplierData}
+            suppliersLoading={suppliersLoading}
+            supplierSearch={supplierSearch}
+            setSupplierSearch={setSupplierSearch}
+            supplierFilter={supplierFilter}
+            setSupplierFilter={setSupplierFilter}
+            supplierVisible={supplierVisible}
+            setSupplierVisible={setSupplierVisible}
+            whtCerts={whtCerts}
+            hiddenButtons={hiddenButtons}
+            vatPopover={vatPopover}
+            setVatPopover={setVatPopover}
+            supplierEditor={supplierEditor}
+            setSupplierEditor={setSupplierEditor}
+            certEditor={certEditor}
+            setCertEditor={setCertEditor}
+            api={suppliersApiRef}
+          />
         ) : tab === "settings" ? (
           SettingsTab()
         ) : (
