@@ -758,7 +758,7 @@ body {
   z-index: 600; width: max-content; min-width: 90px; max-width: min(320px, 80vw);
   max-height: 260px; overflow-y: auto; overflow-x: hidden; padding: 5px; border-radius: 12px;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.82));
-  -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.85);
   box-shadow: 0 18px 44px rgba(15, 23, 42, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
@@ -1920,9 +1920,7 @@ body {
 .modal-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.34);
-  -webkit-backdrop-filter: blur(9px) saturate(140%);
-  backdrop-filter: blur(9px) saturate(140%);
+  background: rgba(15, 23, 42, 0.46);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1932,8 +1930,8 @@ body {
 
 .modal {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.62));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: 16px;
   padding: 24px;
@@ -2084,17 +2082,15 @@ body {
   position: fixed;
   inset: 0;
   z-index: 9999;
-  background: rgba(15, 23, 42, 0.34);
-  -webkit-backdrop-filter: blur(9px) saturate(140%);
-  backdrop-filter: blur(9px) saturate(140%);
+  background: rgba(15, 23, 42, 0.46);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .loading-modal {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.62));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: 16px;
   padding: 32px 40px;
@@ -2592,9 +2588,7 @@ body {
 .vat-popover-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.34);
-  -webkit-backdrop-filter: blur(9px) saturate(140%);
-  backdrop-filter: blur(9px) saturate(140%);
+  background: rgba(15, 23, 42, 0.46);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2603,8 +2597,8 @@ body {
 }
 .vat-popover {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.62));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: 16px;
   box-shadow: 0 30px 70px rgba(15, 23, 42, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.95);
@@ -2848,8 +2842,8 @@ body {
   padding: 9px 12px;
   border-radius: var(--radius-lg);
   background: linear-gradient(180deg, rgba(99, 102, 241, 0.42), rgba(79, 70, 229, 0.20));
-  -webkit-backdrop-filter: blur(20px) saturate(190%);
-  backdrop-filter: blur(20px) saturate(190%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.55);
   box-shadow: 0 14px 36px rgba(49, 46, 129, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.6);
 }
@@ -2967,8 +2961,6 @@ body {
   position: relative;
   background: linear-gradient(180deg, rgba(129, 140, 248, 0.24), rgba(99, 102, 241, 0.08));
   border: 1px solid rgba(129, 140, 248, 0.24);
-  -webkit-backdrop-filter: blur(10px) saturate(160%);
-  backdrop-filter: blur(10px) saturate(160%);
   box-shadow: inset 0 1px 0 rgba(199, 210, 254, 0.5), inset 0 2px 6px rgba(129, 140, 248, 0.1), 0 4px 12px rgba(0, 0, 0, 0.22);
   transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
@@ -3061,8 +3053,7 @@ body {
 
 /* ── History Browser: frosted glass + Concept A cards ── */
 .history-overlay {
-  -webkit-backdrop-filter: blur(9px) saturate(140%);
-  backdrop-filter: blur(9px) saturate(140%);
+  background: rgba(15, 23, 42, 0.46);
 }
 .history-modal {
   display: flex;
@@ -3072,8 +3063,8 @@ body {
   padding: 0;
   overflow: hidden;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.74), rgba(255, 255, 255, 0.58));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.7);
   box-shadow: 0 30px 70px rgba(15, 23, 42, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
@@ -3210,8 +3201,8 @@ body {
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.75);
   background: rgba(255, 255, 255, 0.78);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   box-shadow: 0 18px 44px rgba(15, 23, 42, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   animation: undo-toast-in 0.22s ease-out;
 }
@@ -3433,7 +3424,7 @@ body {
   max-height: 260px; overflow-y: auto; overflow-x: hidden;
   padding: 5px; border-radius: 12px;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.82));
-  -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.85);
   box-shadow: 0 18px 44px rgba(15, 23, 42, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
@@ -3780,8 +3771,8 @@ body {
 /* ── Suppliers tab: History-style glass revamp ── */
 .suppliers-header {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.62));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: 16px;
   box-shadow: 0 20px 50px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95);
@@ -3810,8 +3801,8 @@ body {
 .suppliers-list { gap: 12px; }
 .supplier-card {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.5));
-  -webkit-backdrop-filter: blur(10px) saturate(160%);
-  backdrop-filter: blur(10px) saturate(160%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.8);
   border-radius: 14px;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.9);
@@ -3879,7 +3870,7 @@ body {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 12px; border-radius: 14px;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0.62));
-  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.75);
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
@@ -3908,7 +3899,7 @@ body {
   position: fixed; width: 380px; max-height: 320px; overflow-y: auto; z-index: 3000;
   padding: 6px; border-radius: 12px; display: flex; flex-direction: column; gap: 2px;
   background: linear-gradient(180deg, rgba(255,255,255,0.94), rgba(255,255,255,0.82));
-  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,0.92);
   box-shadow: 0 20px 46px rgba(15,23,42,0.28), inset 0 1px 0 rgba(255,255,255,0.95);
 }
@@ -3959,7 +3950,7 @@ body {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 10px 12px; border-radius: 14px;
   background: linear-gradient(180deg, rgba(255,255,255,0.82), rgba(255,255,255,0.62));
-  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,0.75);
   box-shadow: 0 14px 36px rgba(15,23,42,0.12), inset 0 1px 0 rgba(255,255,255,0.95);
 }
@@ -4079,7 +4070,7 @@ body {
 .cal-pop {
   width: 252px; padding: 10px; border-radius: 14px; z-index: 3000;
   background: linear-gradient(180deg, rgba(255,255,255,0.96), rgba(255,255,255,0.88));
-  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,0.95);
   box-shadow: 0 24px 60px rgba(15,23,42,0.30), inset 0 1px 0 rgba(255,255,255,0.95);
 }
@@ -4135,7 +4126,7 @@ mark.de-hl {
   position: absolute; top: calc(100% + 6px); right: 0; width: 224px; max-height: 280px; overflow-y: auto; z-index: 20;
   padding: 6px; border-radius: 12px; display: flex; flex-direction: column; gap: 2px;
   background: linear-gradient(180deg, rgba(255,255,255,0.94), rgba(255,255,255,0.82));
-  -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,0.92);
   box-shadow: 0 20px 46px rgba(15,23,42,0.28), inset 0 1px 0 rgba(255,255,255,0.95);
 }
@@ -4816,12 +4807,11 @@ mark.de-hl {
 .rail-save:hover { filter:brightness(1.08); }
 
 /* quick search overlay */
-.qs-overlay { position:fixed; inset:0; z-index:1200; background:rgba(4,8,17,.46); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); display:flex; align-items:flex-start; justify-content:center; padding:min(10vh,90px) 20px 20px; }
+.qs-overlay { position:fixed; inset:0; z-index:1200; background:rgba(4,8,17,.58); display:flex; align-items:flex-start; justify-content:center; padding:min(10vh,90px) 20px 20px; }
 .qs-palette {
   width:min(640px, calc(100vw - 40px)); display:flex; flex-direction:column; border-radius:17px; overflow:hidden;
-  background:rgba(13,21,38,.95); border:1px solid rgba(255,255,255,.115);
+  background:rgba(13,21,38,.97); border:1px solid rgba(255,255,255,.115);
   box-shadow:0 34px 100px rgba(0,0,0,.65), 0 0 0 1px rgba(99,102,241,.12), inset 0 1px 0 rgba(255,255,255,.07);
-  backdrop-filter:blur(28px) saturate(150%); -webkit-backdrop-filter:blur(28px) saturate(150%);
 }
 .qs-input-row { display:flex; align-items:center; gap:11px; height:58px; padding:0 15px; border-bottom:1px solid rgba(255,255,255,.07); color:#818cf8; }
 .qs-input { flex:1; border:0; outline:0; background:transparent; color:#f8fafc; font:500 14px Inter,ui-sans-serif,system-ui,sans-serif; min-width:0; }
@@ -4860,3 +4850,6 @@ mark.de-hl {
 .qs-keys { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
 .qs-keys kbd { font-size:8px; padding:1.5px 4px; }
 .qs-status { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:260px; }
+
+/* Show-more controls for windowed lists */
+.history-more, .suppliers-more { display:block; width:100%; margin-top:8px; }

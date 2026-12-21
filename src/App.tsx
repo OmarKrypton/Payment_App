@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, memo } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -1165,6 +1165,173 @@ const readHiddenButtons = (): HiddenButtons => {
   } catch { return { ...DEFAULT_HIDDEN_BUTTONS }; }
 };
 
+type QuickSearchItem = {
+  type: "doc" | "supplier" | "pool" | "page";
+  group: string;
+  icon: any;
+  tone: string;
+  title: string;
+  sub: string;
+  badge: string;
+  badgeTone: string;
+  action: () => void;
+  key: string;
+  hay: string;
+};
+
+type QuickSearchFilter = "all" | "doc" | "supplier" | "pool" | "page";
+
+// The palette owns its query/filter/selection state so typing never re-renders
+// the rest of the app (which includes the large active tab).
+const QuickSearchPalette = memo(function QuickSearchPalette({
+  items, onClose, t, docCount, supplierCount, poolCount,
+}: {
+  items: QuickSearchItem[];
+  onClose: () => void;
+  t: (zh: string, en: string) => string;
+  docCount: number;
+  supplierCount: number;
+  poolCount: number;
+}) {
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<QuickSearchFilter>("all");
+  const [index, setIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+    return items.filter((it) => {
+      if (filter !== "all" && it.type !== filter) return false;
+      if (!terms.length) return true;
+      return terms.every((term) => it.hay.includes(term) || it.title.toLowerCase().includes(term) || it.sub.toLowerCase().includes(term));
+    }).slice(0, 40);
+  }, [items, query, filter]);
+
+  useEffect(() => { inputRef.current?.focus(); }, []);
+
+  useEffect(() => {
+    if (index >= filtered.length) setIndex(Math.max(0, filtered.length - 1));
+  }, [filtered.length, index]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setIndex((i) => Math.min(i + 1, Math.max(0, filtered.length - 1)));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setIndex((i) => Math.max(i - 1, 0));
+        return;
+      }
+      if (e.key === "Enter") {
+        const item = filtered[index];
+        if (item) {
+          e.preventDefault();
+          item.action();
+          onClose();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [filtered, index, onClose]);
+
+  return (
+    <div className="qs-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="qs-palette" role="dialog" aria-label={t("快速搜索", "Quick search")}>
+        <div className="qs-input-row">
+          <IconSearch size={18} />
+          <input
+            ref={inputRef}
+            className="qs-input"
+            type="text"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setIndex(0); }}
+            placeholder={t("搜索发票、供应商、文档…", "Search invoices, suppliers, documents…")}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <button className="qs-esc" type="button" onClick={onClose}><kbd>Esc</kbd></button>
+        </div>
+        <div className="qs-filters" role="tablist" aria-label={t("结果类型", "Result types")}>
+          {([
+            ["all", t("全部", "All")],
+            ["doc", t("文档", "Documents")],
+            ["supplier", t("供应商", "Suppliers")],
+            ["pool", t("发票池", "Pool")],
+            ["page", t("页面", "Pages")],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`qs-filter${filter === key ? " on" : ""}`}
+              onClick={() => { setFilter(key); setIndex(0); }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="qs-results">
+          {filtered.length === 0 ? (
+            <div className="qs-empty">
+              <div className="qs-empty-icon"><IconSearch size={18} /></div>
+              <b>{query.trim() ? t(`未找到 “${query}”`, `No matches for "${query}"`) : t("输入以搜索", "Type to search")}</b>
+              <span>{t("试试单据号、供应商名称或页面标题。", "Try a serial, supplier name, or page title.")}</span>
+            </div>
+          ) : (() => {
+            const groups: Array<{ name: string; items: typeof filtered }> = [];
+            for (const item of filtered) {
+              const last = groups[groups.length - 1];
+              if (!last || last.name !== item.group) groups.push({ name: item.group, items: [item] });
+              else last.items.push(item);
+            }
+            let idx = -1;
+            return groups.map((g) => (
+              <div className="qs-group" key={g.name}>
+                <div className="qs-group-head">{g.name}</div>
+                {g.items.map((item) => {
+                  idx += 1;
+                  const itemIndex = idx;
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`qs-item${itemIndex === index ? " sel" : ""}`}
+                      onMouseEnter={() => setIndex(itemIndex)}
+                      onClick={() => { item.action(); onClose(); }}
+                    >
+                      <span className={`qs-item-icon ${item.tone}`}><Icon size={15} /></span>
+                      <span className="qs-item-main">
+                        <span className="qs-item-title">{item.title}</span>
+                        <span className="qs-item-sub">{item.sub}</span>
+                      </span>
+                      <span className={`qs-item-badge ${item.badgeTone}`}>{item.badge}</span>
+                      {itemIndex === index && <span className="qs-item-enter">↵</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            ));
+          })()}
+        </div>
+        <div className="qs-foot">
+          <div className="qs-keys"><kbd>↑</kbd><kbd>↓</kbd> {t("导航", "navigate")} <kbd>↵</kbd> {t("打开", "open")} <kbd>/</kbd> {t("搜索", "search")}</div>
+          <div className="qs-status">{docCount} {t("份文档", "docs")} · {supplierCount} {t("家供应商", "suppliers")} · {poolCount} {t("条发票池", "pool items")}</div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 function App() {
   const [tab, setTab] = useState<"bank" | "import" | "suppliers" | "entries" | "settings">("bank");
   const [lang, setLang] = useState<"zh" | "en">("en");
@@ -1184,9 +1351,6 @@ function App() {
     });
   }, []);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
-  const [quickSearchQuery, setQuickSearchQuery] = useState("");
-  const [quickSearchFilter, setQuickSearchFilter] = useState<"all" | "doc" | "supplier" | "pool" | "page">("all");
-  const [quickSearchIndex, setQuickSearchIndex] = useState(0);
   const [sidebarSections, setSidebarSections] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem("sidebar_sections") || '{"document":true,"workspace":true,"integrations":true}'); } catch { return { document: true, workspace: true, integrations: true }; }
   });
@@ -1197,17 +1361,11 @@ function App() {
       return next;
     });
   }, []);
-  const quickSearchInputRef = useRef<HTMLInputElement>(null);
   const openQuickSearch = useCallback(() => {
     setQuickSearchOpen(true);
-    setQuickSearchIndex(0);
-    setTimeout(() => quickSearchInputRef.current?.focus(), 0);
   }, []);
   const closeQuickSearch = useCallback(() => {
     setQuickSearchOpen(false);
-    setQuickSearchQuery("");
-    setQuickSearchFilter("all");
-    setQuickSearchIndex(0);
   }, []);
   const [computed, setComputed] = useState<CalcResult>(EMPTY_CALC);
   const [ackedWarningSig, setAckedWarningSig] = useState("");
@@ -1257,6 +1415,7 @@ function App() {
   const [historyStatusFilter, setHistoryStatusFilter] = useState<"all" | "approve" | "conditional" | "reject" | "pending">("all");
   const [historyPaidFilter, setHistoryPaidFilter] = useState<"all" | "paid" | "unpaid">("all");
   const [historySort, setHistorySort] = useState<"newest" | "oldest" | "label">("newest");
+  const [historyVisible, setHistoryVisible] = useState(80);
   // Pending Paid/Unpaid change: opening the confirmation dialog never mutates
   // anything, so a cancelled toggle leaves the document untouched.
   const [paidDialog, setPaidDialog] = useState<{
@@ -1311,9 +1470,11 @@ function App() {
   const [resultSearch, setResultSearch] = useState("");
   const [overwriteTarget, setOverwriteTarget] = useState<{ id: number; label: string; remote: boolean } | null>(null);
   // "Saved" means persisted to history — not merely having a serial typed.
-  // savedJsonRef holds the form as last saved/loaded/newed; any later edit makes
-  // the document dirty. guardUnsaved() intercepts New/Load when dirty.
-  const savedJsonRef = useRef<string>("");
+  // savedFormRef holds the form object as last saved/loaded/newed; every edit
+  // replaces formRef.current with a new object, so reference equality is a
+  // cheap dirty check (no JSON.stringify on every render).
+  const savedFormRef = useRef<FormData | null>(null);
+  const historyMetaCacheRef = useRef<Map<string, { json: string; info: { label: string; value: string }[]; currency: string }>>(new Map());
   const [docStatus, setDocStatus] = useState<"draft" | "saved">("draft");
   const [pendingAction, setPendingAction] = useState<{ run: () => void } | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: number; remote: boolean; label: string; approve: boolean; request: boolean } | null>(null);
@@ -1331,18 +1492,19 @@ function App() {
     approve: true,
     request: false,
   });
-  const isDocDirty = savedJsonRef.current !== "" && JSON.stringify(formRef.current) !== savedJsonRef.current;
+  const isDocDirty = savedFormRef.current !== null && formRef.current !== savedFormRef.current;
   const docPill = isDocDirty
     ? { cls: "dirty", label: t("未保存", "Unsaved") }
     : docStatus === "saved"
       ? { cls: "saved", label: t("已保存", "Saved") }
       : { cls: "draft", label: t("草稿", "Draft") };
   const guardUnsaved = (run: () => void) => {
-    const dirty = savedJsonRef.current !== "" && JSON.stringify(formRef.current) !== savedJsonRef.current;
+    const dirty = savedFormRef.current !== null && formRef.current !== savedFormRef.current;
     if (!dirty) { run(); return; }
     setPendingAction({ run });
   };
   const [supplierSearch, setSupplierSearch] = useState("");
+  const [supplierVisible, setSupplierVisible] = useState(80);
   const [supplierFilter, setSupplierFilter] = useState<"all" | "wht-free" | "withholding" | "renew" | "free-zone">("all");
   const [supplierData, setSupplierData] = useState<SupplierInfo[]>([]);
   const [suppliersLoading, setSuppliersLoading] = useState(false);
@@ -1456,7 +1618,7 @@ function App() {
 
   // Splash screen: show the branded intro once on start, then fade into the app.
   useEffect(() => {
-    const timer = setTimeout(() => setShowSplash(false), 4600);
+    const timer = setTimeout(() => setShowSplash(false), 800);
     return () => clearTimeout(timer);
   }, []);
 
@@ -1483,7 +1645,7 @@ function App() {
       try {
         const cfg = await invoke<FormData>("load_config");
         formRef.current = cfg;
-        savedJsonRef.current = JSON.stringify(cfg);
+        savedFormRef.current = cfg;
         setTab(cfg.doc_type === "import" ? "import" : "bank");
         recalc(cfg);
       } catch (e) {
@@ -3769,7 +3931,7 @@ function App() {
           <div className="history-empty">{t("没有供应商数据。请先保存文档并同步发票池。", "No supplier data. Save documents and sync the invoice pool first.")}</div>
         ) : (
           <div className="suppliers-list">
-            {filtered.map((s) => (
+            {filtered.slice(0, supplierVisible).map((s) => (
               <div key={s.taxId} className="supplier-card">
                 <div className="supplier-card-head">
                   <div className="supplier-glyph" style={{ background: badgeColor(s).b, color: badgeColor(s).f }}>
@@ -3913,6 +4075,11 @@ function App() {
                 )}
               </div>
             ))}
+            {filtered.length > supplierVisible && (
+              <button className="hc-btn suppliers-more" onClick={() => setSupplierVisible(v => v + 80)}>
+                {t("显示更多", "Show more")} ({supplierVisible}/{filtered.length})
+              </button>
+            )}
           </div>
         )}
 
@@ -4371,7 +4538,7 @@ function App() {
     setResultSearch("");
     setOverwriteTarget(null);
     await recalc(formRef.current);
-    savedJsonRef.current = JSON.stringify(formRef.current);
+    savedFormRef.current = formRef.current;
     setDocStatus("draft");
     try { await invoke("save_config", { data: formRef.current }); } catch {}
   }, [recalc]);
@@ -4741,7 +4908,7 @@ function App() {
       setOverwriteTarget({ ...target, label: newLabel });
       await loadHistoryList(historySearch);
       await loadSavedDocsIndex();
-      savedJsonRef.current = JSON.stringify(formRef.current);
+      savedFormRef.current = formRef.current;
       setDocStatus("saved");
       return true;
     }
@@ -4831,7 +4998,7 @@ function App() {
       if (savedId != null) {
         setOverwriteTarget({ id: savedId, label, remote: savedRemote });
       }
-      savedJsonRef.current = JSON.stringify(formRef.current);
+      savedFormRef.current = formRef.current;
       setDocStatus("saved");
     }
     return saved;
@@ -4889,7 +5056,7 @@ function App() {
       if (!parsed.paid_by) parsed.paid_by = "";
       if (parsed.payment_exchange_rate === undefined) parsed.payment_exchange_rate = "";
       formRef.current = parsed;
-      savedJsonRef.current = JSON.stringify(parsed);
+      savedFormRef.current = parsed;
       setDocStatus("saved");
       // A loaded snapshot becomes the save target: pressing Save updates this
       // snapshot in place instead of creating a new one. Keep the source (local
@@ -4907,7 +5074,7 @@ function App() {
       await autoValidateAttachedInvoices();
       // Whatever the load auto-reconciled (pool claims, draft numbering) is the
       // baseline, so a freshly loaded document is never considered "unsaved".
-      savedJsonRef.current = JSON.stringify(formRef.current);
+      savedFormRef.current = formRef.current;
     } catch (e) {
       console.error("loadSnapshot failed", e);
     }
@@ -6982,9 +7149,11 @@ function App() {
     const targets = rows.filter(Boolean);
     if (!targets.length) return;
     const current = formRef.current;
+    const wasClean = savedFormRef.current === current;
     const visible = documentWithoutPoolRows(current, targets);
     if (visible !== current) {
       formRef.current = visible;
+      if (wasClean) savedFormRef.current = visible;
       await recalc(visible);
       queueFlush();
     }
@@ -7009,7 +7178,6 @@ function App() {
       } else {
         await invoke("update_history_data", { id: overwriteTarget.id, dataJson });
       }
-      savedJsonRef.current = dataJson;
       setSynced(true);
       loadHistoryList(historySearch);
       loadSavedDocsIndex();
@@ -7077,6 +7245,7 @@ function App() {
           return;
         }
         const current = formRef.current;
+        const wasClean = savedFormRef.current === current;
         const label = (current.doc_serial || "").trim() || currentClaimLabel();
         changedLabel = label;
         let baseDoc: any = current;
@@ -7098,7 +7267,6 @@ function App() {
             } else {
               await invoke("update_history_data", { id: overwriteTarget.id, dataJson });
             }
-            savedJsonRef.current = dataJson;
             setSynced(true);
           } catch (e: any) {
             showAlert(`${t("保存付款状态失败", "Could not save payment status")}: ${e.message || e}`);
@@ -7108,6 +7276,7 @@ function App() {
         formRef.current = release
           ? { ...detachAttachedInvoices(current), paid: next, paid_at: at, paid_by: by }
           : { ...current, paid: next, paid_at: at, paid_by: by };
+        if (wasClean && overwriteTarget) savedFormRef.current = formRef.current;
         queueFlush();
         docForRelease = current;
         releaseLabel = label;
@@ -7142,11 +7311,12 @@ function App() {
         // If the same document is open in the editor, mirror the change there.
         const openLabel = (formRef.current.doc_serial || "").trim() || overwriteTarget?.label || "";
         if (openLabel && openLabel === h.label) {
+          const wasClean = savedFormRef.current === formRef.current;
           formRef.current = release
             ? { ...detachAttachedInvoices(formRef.current), paid: next, paid_at: at, paid_by: by }
             : { ...formRef.current, paid: next, paid_at: at, paid_by: by };
+          if (wasClean && overwriteTarget && overwriteTarget.label === h.label) savedFormRef.current = formRef.current;
           queueFlush();
-          if (overwriteTarget && overwriteTarget.label === h.label) savedJsonRef.current = dataJson;
         }
         docForRelease = parsed;
         releaseLabel = label || h.label;
@@ -7606,20 +7776,8 @@ function App() {
     }
   };
 
-  const quickSearchItems = useMemo(() => {
-    const items: Array<{
-      type: "doc" | "supplier" | "pool" | "page";
-      group: string;
-      icon: any;
-      tone: string;
-      title: string;
-      sub: string;
-      badge: string;
-      badgeTone: string;
-      action: () => void;
-      key: string;
-      hay: string;
-    }> = [];
+  const quickSearchItems = useMemo((): QuickSearchItem[] => {
+    const items: QuickSearchItem[] = [];
 
     const docsByLabel = new Map<string, any>();
     for (const d of (historyList || []) as any[]) {
@@ -7737,22 +7895,6 @@ function App() {
     return items;
   }, [historyList, savedDocsIndex, supplierData, poolList, t, deStats.total]);
 
-  const filteredQuickSearch = useMemo(() => {
-    const q = quickSearchQuery.trim().toLowerCase();
-    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
-    return quickSearchItems.filter((it) => {
-      if (quickSearchFilter !== "all" && it.type !== quickSearchFilter) return false;
-      if (!terms.length) return true;
-      return terms.every((term) => it.hay.includes(term) || it.title.toLowerCase().includes(term) || it.sub.toLowerCase().includes(term));
-    }).slice(0, 40);
-  }, [quickSearchItems, quickSearchQuery, quickSearchFilter]);
-
-  useEffect(() => {
-    if (quickSearchIndex >= filteredQuickSearch.length) {
-      setQuickSearchIndex(Math.max(0, filteredQuickSearch.length - 1));
-    }
-  }, [filteredQuickSearch.length, quickSearchIndex]);
-
   useEffect(() => {
     if (!quickSearchOpen) return;
     warmDataSources();
@@ -7760,41 +7902,16 @@ function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || quickSearchOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       const typing = tag === "input" || tag === "textarea" || tag === "select" || (e.target as HTMLElement | null)?.isContentEditable;
-      if (e.key === "/" && !typing && !quickSearchOpen) {
-        e.preventDefault();
-        openQuickSearch();
-        return;
-      }
-      if (!quickSearchOpen) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeQuickSearch();
-        return;
-      }
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setQuickSearchIndex((i) => Math.min(i + 1, Math.max(0, filteredQuickSearch.length - 1)));
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setQuickSearchIndex((i) => Math.max(i - 1, 0));
-        return;
-      }
-      if (e.key === "Enter") {
-        const item = filteredQuickSearch[quickSearchIndex];
-        if (item) {
-          e.preventDefault();
-          item.action();
-          closeQuickSearch();
-        }
-      }
+      if (typing) return;
+      e.preventDefault();
+      openQuickSearch();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [quickSearchOpen, filteredQuickSearch, quickSearchIndex, openQuickSearch, closeQuickSearch]);
+  }, [quickSearchOpen, openQuickSearch]);
 
   const bankRowKey = (r: any) => `${r.sheet}|${r.row}`;
 
@@ -8423,59 +8540,70 @@ function App() {
                 return bt - at;
               });
               if (sorted.length === 0) return <div className="history-empty">{t("未找到快照", "No snapshots found")}</div>;
-              return sorted.map(h => {
+              const shown = sorted.slice(0, historyVisible);
+              return (
+                <>
+                {shown.map(h => {
                 const isOwn = !h.owner || h.owner === authUserId;
                 const pendingDelete = h.delete_requested_at != null;
                 const auditorName = h.auditor ? h.auditor.split("@")[0] : "";
-                const snapInfo = (() => {
-                  try {
-                    const p = JSON.parse(h.data_json || "{}");
-                    const isImport = p.doc_type === "import";
-                    const taxSet = new Set<string>();
-                    const coSet = new Set<string>();
-                    const invSet = new Set<string>();
-                    if (isImport) {
-                      (p.import_entries || []).forEach((e: any) => {
-                        if (e.attached_invoice) invSet.add(e.attached_invoice);
-                        const tax = extractTaxIdFromName(e.service_name) || e.seller_tax_id;
-                        if (tax) taxSet.add(tax);
-                      });
-                    } else {
-                      (p.seller_tax_ids || []).forEach((x: string) => x && taxSet.add(x));
-                      if (p.seller_tax_id) taxSet.add(p.seller_tax_id);
-                      (p.invoices || []).forEach((inv: any) => {
-                        if (inv.invoice_no) invSet.add(inv.invoice_no);
-                        if (inv.company_name) coSet.add(inv.company_name);
-                        if (inv.seller_tax_id) taxSet.add(inv.seller_tax_id);
-                      });
-                    }
-                    const rows: { label: string; value: string }[] = [];
-                    if (p.remainder_of) rows.push({ label: t("剩余部分", "Remainder of"), value: p.remainder_of });
-                    const keptTax = dedupeTaxIds(taxSet);
-                    if (keptTax.length > 0) rows.push({ label: t("卖方税号", "Seller TAX ID"), value: keptTax.join(", ") });
-                    if (coSet.size > 0) rows.push({ label: t("公司名称", "Company"), value: Array.from(coSet).join(", ") });
-                    if (invSet.size > 0) rows.push({ label: t("发票", "Invoices"), value: Array.from(invSet).join(", ") });
-                    return rows;
-                  } catch { return [] as { label: string; value: string }[]; }
-                })();
+                const metaKey = `${lang}:${h.remote ? "r" : "l"}:${h.id}`;
+                let meta = historyMetaCacheRef.current.get(metaKey);
+                if (!meta || meta.json !== h.data_json) {
+                  const snapInfo = (() => {
+                    try {
+                      const p = JSON.parse(h.data_json || "{}");
+                      const isImport = p.doc_type === "import";
+                      const taxSet = new Set<string>();
+                      const coSet = new Set<string>();
+                      const invSet = new Set<string>();
+                      if (isImport) {
+                        (p.import_entries || []).forEach((e: any) => {
+                          if (e.attached_invoice) invSet.add(e.attached_invoice);
+                          const tax = extractTaxIdFromName(e.service_name) || e.seller_tax_id;
+                          if (tax) taxSet.add(tax);
+                        });
+                      } else {
+                        (p.seller_tax_ids || []).forEach((x: string) => x && taxSet.add(x));
+                        if (p.seller_tax_id) taxSet.add(p.seller_tax_id);
+                        (p.invoices || []).forEach((inv: any) => {
+                          if (inv.invoice_no) invSet.add(inv.invoice_no);
+                          if (inv.company_name) coSet.add(inv.company_name);
+                          if (inv.seller_tax_id) taxSet.add(inv.seller_tax_id);
+                        });
+                      }
+                      const rows: { label: string; value: string }[] = [];
+                      if (p.remainder_of) rows.push({ label: t("剩余部分", "Remainder of"), value: p.remainder_of });
+                      const keptTax = dedupeTaxIds(taxSet);
+                      if (keptTax.length > 0) rows.push({ label: t("卖方税号", "Seller TAX ID"), value: keptTax.join(", ") });
+                      if (coSet.size > 0) rows.push({ label: t("公司名称", "Company"), value: Array.from(coSet).join(", ") });
+                      if (invSet.size > 0) rows.push({ label: t("发票", "Invoices"), value: Array.from(invSet).join(", ") });
+                      return rows;
+                    } catch { return [] as { label: string; value: string }[]; }
+                  })();
+                  const snapCurrency = (() => {
+                    try {
+                      const p = JSON.parse(h.data_json || "{}");
+                      if (p.doc_currency) return String(p.doc_currency).toUpperCase();
+                      // Snapshots saved before the currency field existed: infer from
+                      // the attached invoices so an old USD document is not shown as EGP.
+                      const curs = (p.invoices || [])
+                        .map((inv: any) => String(inv.currency || "").toUpperCase())
+                        .filter(Boolean);
+                      return curs.find((c: string) => c !== "EGP") || "EGP";
+                    } catch { return "EGP"; }
+                  })();
+                  meta = { json: h.data_json || "", info: snapInfo, currency: snapCurrency };
+                  historyMetaCacheRef.current.set(metaKey, meta);
+                }
+                const snapInfo = meta!.info;
+                const snapCurrency = meta!.currency;
                 const remInfo = snapInfo.find(r => r.label === t("剩余部分", "Remainder of"));
                 const paidInfo = h.doc_type === "import"
                   ? ""
                   : h.paid
                     ? [t("已付款", "Paid"), h.paid_at ? paidDateLabel(h.paid_at) : "", h.paid_by ? h.paid_by.split("@")[0] : ""].filter(Boolean).join(" · ")
                     : t("未付款", "Not paid");
-                const snapCurrency = (() => {
-                  try {
-                    const p = JSON.parse(h.data_json || "{}");
-                    if (p.doc_currency) return String(p.doc_currency).toUpperCase();
-                    // Snapshots saved before the currency field existed: infer from
-                    // the attached invoices so an old USD document is not shown as EGP.
-                    const curs = (p.invoices || [])
-                      .map((inv: any) => String(inv.currency || "").toUpperCase())
-                      .filter(Boolean);
-                    return curs.find((c: string) => c !== "EGP") || "EGP";
-                  } catch { return "EGP"; }
-                })();
                 return (
                 <div key={h.id} className={`hc-item ${h.final_decision === "approve" ? "ap" : h.final_decision === "conditional" ? "co" : h.final_decision === "reject" ? "rj" : ""}${pendingDelete ? " pending" : ""}${h.doc_type === "import" ? "" : h.paid ? " paid-doc" : " unpaid-doc"}`}>
                   <span className="hc-bar" />
@@ -8534,7 +8662,14 @@ function App() {
                   </div>
                 </div>
                 );
-              });
+                })}
+                {sorted.length > historyVisible && (
+                  <button className="hc-btn history-more" onClick={() => setHistoryVisible(v => v + 80)}>
+                    {t("显示更多", "Show more")} ({shown.length}/{sorted.length})
+                  </button>
+                )}
+                </>
+              );
             })()}
           </div>
 </div>
@@ -9330,90 +9465,14 @@ function App() {
         </div>
       )}
       {quickSearchOpen && (
-        <div className="qs-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) closeQuickSearch(); }}>
-          <div className="qs-palette" role="dialog" aria-label={t("快速搜索", "Quick search")}>
-            <div className="qs-input-row">
-              <IconSearch size={18} />
-              <input
-                ref={quickSearchInputRef}
-                className="qs-input"
-                type="text"
-                value={quickSearchQuery}
-                onChange={(e) => { setQuickSearchQuery(e.target.value); setQuickSearchIndex(0); }}
-                placeholder={t("搜索发票、供应商、文档…", "Search invoices, suppliers, documents…")}
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <button className="qs-esc" type="button" onClick={closeQuickSearch}><kbd>Esc</kbd></button>
-            </div>
-            <div className="qs-filters" role="tablist" aria-label={t("结果类型", "Result types")}>
-              {([
-                ["all", t("全部", "All")],
-                ["doc", t("文档", "Documents")],
-                ["supplier", t("供应商", "Suppliers")],
-                ["pool", t("发票池", "Pool")],
-                ["page", t("页面", "Pages")],
-              ] as const).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={`qs-filter${quickSearchFilter === key ? " on" : ""}`}
-                  onClick={() => { setQuickSearchFilter(key); setQuickSearchIndex(0); }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <div className="qs-results">
-              {filteredQuickSearch.length === 0 ? (
-                <div className="qs-empty">
-                  <div className="qs-empty-icon"><IconSearch size={18} /></div>
-                  <b>{quickSearchQuery.trim() ? t(`未找到 “${quickSearchQuery}”`, `No matches for "${quickSearchQuery}"`) : t("输入以搜索", "Type to search")}</b>
-                  <span>{t("试试单据号、供应商名称或页面标题。", "Try a serial, supplier name, or page title.")}</span>
-                </div>
-              ) : (() => {
-                const groups: Array<{ name: string; items: typeof filteredQuickSearch }> = [];
-                for (const item of filteredQuickSearch) {
-                  const last = groups[groups.length - 1];
-                  if (!last || last.name !== item.group) groups.push({ name: item.group, items: [item] });
-                  else last.items.push(item);
-                }
-                let idx = -1;
-                return groups.map((g) => (
-                  <div className="qs-group" key={g.name}>
-                    <div className="qs-group-head">{g.name}</div>
-                    {g.items.map((item) => {
-                      idx += 1;
-                      const itemIndex = idx;
-                      const Icon = item.icon;
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          className={`qs-item${itemIndex === quickSearchIndex ? " sel" : ""}`}
-                          onMouseEnter={() => setQuickSearchIndex(itemIndex)}
-                          onClick={() => { item.action(); closeQuickSearch(); }}
-                        >
-                          <span className={`qs-item-icon ${item.tone}`}><Icon size={15} /></span>
-                          <span className="qs-item-main">
-                            <span className="qs-item-title">{item.title}</span>
-                            <span className="qs-item-sub">{item.sub}</span>
-                          </span>
-                          <span className={`qs-item-badge ${item.badgeTone}`}>{item.badge}</span>
-                          {itemIndex === quickSearchIndex && <span className="qs-item-enter">↵</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ));
-              })()}
-            </div>
-            <div className="qs-foot">
-              <div className="qs-keys"><kbd>↑</kbd><kbd>↓</kbd> {t("导航", "navigate")} <kbd>↵</kbd> {t("打开", "open")} <kbd>/</kbd> {t("搜索", "search")}</div>
-              <div className="qs-status">{historyList.length} {t("份文档", "docs")} · {supplierData.length} {t("家供应商", "suppliers")} · {poolList.length} {t("条发票池", "pool items")}</div>
-            </div>
-          </div>
-        </div>
+        <QuickSearchPalette
+          items={quickSearchItems}
+          onClose={closeQuickSearch}
+          t={t}
+          docCount={historyList.length}
+          supplierCount={supplierData.length}
+          poolCount={poolList.length}
+        />
       )}
       {tip && <div className="sb-tooltip" style={{ left: tip.x, top: tip.y }}>{tip.text}</div>}
     </div>
