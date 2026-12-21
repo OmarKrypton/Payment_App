@@ -3527,10 +3527,8 @@ function App() {
               <div className="computed-value highlight" style={{ color: 'var(--green)', borderColor: 'var(--green)' }}>{fmtUsd(importSplit.usdInclVat)}</div>
               <div className="field-sub" style={{ marginTop: 2 }}>= {fmt(importSplit.usdEgpInclVat)}</div>
             </div>
-            <div className="field">
-              <label className="field-label">{t("发票", "Invoices")}</label>
-              <div className="computed-value">{(data.import_entries ?? []).filter((e: any) => e.attached_invoice).length}</div>
-            </div>
+            <Computed label={t("VAT 合计", "Total VAT")} value={computed.import_total_vat} highlight />
+            <Computed label={t("WHT 合计", "Total WHT")} value={computed.import_total_wht} highlight />
           </div>
         </div>
       </div>
