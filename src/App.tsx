@@ -409,15 +409,20 @@ const importEntryAppliedWht = (e: any): boolean =>
 
 // Normalise a WHT rate for display: "1", "1%", " 1 % " -> "1%"; 0/blank -> "".
 const positiveWhtRate = (rate: any): string => {
-  const raw = String(rate ?? "").trim();
-  const pct = parseFloat(raw.replace('%', '')) || 0;
-  if (pct <= 0) return "";
-  return raw.includes('%') ? raw : `${pct}%`;
+  const pct = parseFloat(String(rate ?? "").replace('%', '').trim()) || 0;
+  return pct > 0 ? `${pct}%` : "";
 };
+// List every distinct withheld rate in ascending order ("1% / 3%"), so a
+// supplier or document that withholds at both 1% and 3% shows both rates.
 const summarizeWhtRates = (rates: string[]): string => {
-  const uniq = Array.from(new Set(rates.filter(Boolean)));
-  if (uniq.length === 0) return "";
-  return uniq.length === 1 ? uniq[0] : "Multi";
+  const byPct = new Map<number, string>();
+  for (const rate of rates) {
+    const clean = positiveWhtRate(rate);
+    if (!clean) continue;
+    const pct = parseFloat(clean.replace('%', ''));
+    if (!byPct.has(pct)) byPct.set(pct, clean);
+  }
+  return [...byPct.entries()].sort((x, y) => x[0] - y[0]).map(([, label]) => label).join(" / ");
 };
 // Effective WHT rate(s) for a bank document: declared rate, manual rate rows,
 // or (for older/manual invoices) the rate implied by the invoice WHT amounts.
@@ -495,9 +500,9 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
     a.vat[r].set(kind, (a.vat[r].get(kind) || 0) + 1);
   };
   const bumpWht = (a: Acc, rate: string) => {
-    const pct = parseFloat((rate || "0").replace('%', '')) || 0;
-    if (pct > 0) {
-      a.whtRates.set((rate || "").trim(), (a.whtRates.get((rate || "").trim()) || 0) + 1);
+    const clean = positiveWhtRate(rate);
+    if (clean) {
+      a.whtRates.set(clean, (a.whtRates.get(clean) || 0) + 1);
       a.whtDocs++;
     }
   };
@@ -646,7 +651,7 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
       })
       .sort((x, y) => y.count - x.count);
     const whtRate = a.whtRates.size
-      ? [...a.whtRates.entries()].sort((x, y) => y[1] - x[1])[0][0]
+      ? summarizeWhtRates([...a.whtRates.keys()])
       : null;
     result.push({
       taxId,
