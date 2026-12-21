@@ -3527,6 +3527,10 @@ function App() {
               <div className="computed-value highlight" style={{ color: 'var(--green)', borderColor: 'var(--green)' }}>{fmtUsd(importSplit.usdInclVat)}</div>
               <div className="field-sub" style={{ marginTop: 2 }}>= {fmt(importSplit.usdEgpInclVat)}</div>
             </div>
+            <div className="field">
+              <label className="field-label">{t("发票", "Invoices")}</label>
+              <div className="computed-value">{(data.import_entries ?? []).filter((e: any) => e.attached_invoice).length}</div>
+            </div>
           </div>
         </div>
       </div>
@@ -7986,7 +7990,7 @@ function App() {
                 </div>
                 <div className="sb-brand-text">
                   <div className="sb-brand-name">Vouchify</div>
-                  <div className="sb-brand-sub">{t("税务工作台", "Tax workspace")}</div>
+                  <div className="sb-brand-sub">{t("付款凭证", "Payment Voucher")}</div>
                 </div>
               </div>
               <button className="sb-icon-btn" data-tip={t("收起", "Collapse")} aria-label={t("收起侧边栏", "Collapse sidebar")} onClick={toggleSidebar}>
@@ -8013,7 +8017,7 @@ function App() {
               </div>
               <div className="sb-doc-meta">
                 <span className="sb-pill type">{isImport ? t("进口", "Import") : t("银行", "Bank")}</span>
-                <span>{`${(isImport ? (data.import_entries ?? []).filter((e: any) => e.attached_invoice) : (data.invoices ?? [])).length} ${t("发票", "invoices")}`}</span>
+                {!isImport && <span>{`${(data.invoices ?? []).length} ${t("发票", "invoices")}`}</span>}
                 {!isImport && <>
                   <span className="sb-dot" />
                   <span>{data.paid ? t("已付款", "Paid") : t("未付款", "Unpaid")}</span>
