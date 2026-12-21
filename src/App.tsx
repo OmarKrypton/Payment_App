@@ -4483,62 +4483,85 @@ function App() {
     const cacheKey = `history|${search}`;
     if (!force && isViewFresh("history", cacheKey)) return;
     setHistoryLoading(true);
+    const mapLocal = (h: HistoryEntry): any => {
+      let final_decision = "";
+      let doc_type = "bank";
+      let auditor = "";
+      let paid = false, paid_at = "", paid_by = "";
+      try {
+        const parsed = JSON.parse(h.data_json || "{}");
+        final_decision = parsed.final_decision || "";
+        doc_type = parsed.doc_type || "bank";
+        auditor = parsed.auditor || "";
+        paid = parsed.paid === true;
+        paid_at = parsed.paid_at || "";
+        paid_by = parsed.paid_by || "";
+      } catch {}
+      return { ...h, final_decision, doc_type, auditor, paid, paid_at, paid_by, remote: false, ts: snapshotTs(h.created_at) };
+    };
+    const mapRemote = (r: any): any => {
+      let final_decision = "";
+      let doc_type = "bank";
+      let auditor = "";
+      let paid = false, paid_at = "", paid_by = "";
+      try {
+        const parsed = JSON.parse(r.data_json);
+        final_decision = parsed.final_decision || "";
+        doc_type = parsed.doc_type || "bank";
+        auditor = parsed.auditor || "";
+        paid = parsed.paid === true;
+        paid_at = parsed.paid_at || "";
+        paid_by = parsed.paid_by || "";
+      } catch {}
+      return {
+        id: r.id,
+        label: r.label,
+        notes: r.notes,
+        data_json: r.data_json,
+        created_at: new Date(r.created_at).toLocaleString(),
+        ts: new Date(r.created_at).getTime(),
+        owner: r.user_id,
+        delete_requested_at: r.delete_requested_at,
+        delete_requested_by: r.delete_requested_by,
+        final_decision,
+        doc_type,
+        auditor,
+        paid,
+        paid_at,
+        paid_by,
+        remote: true,
+      };
+    };
+    const mergeRows = (remoteRows: any[], localRows: HistoryEntry[]) => {
+      const seen = new Set<string>();
+      const merged: any[] = [];
+      for (const r of remoteRows) {
+        const label = String(r.label || "");
+        if (seen.has(label)) continue;
+        seen.add(label);
+        merged.push(mapRemote(r));
+      }
+      for (const h of localRows) {
+        const label = String(h.label || "");
+        if (seen.has(label)) continue;
+        seen.add(label);
+        merged.push(mapLocal(h));
+      }
+      return merged;
+    };
     if (authUser) {
       try {
-        const rows = await listSnapshotsRemote(search);
-        setHistoryList(rows.map(r => {
-          let final_decision = "";
-          let doc_type = "bank";
-          let auditor = "";
-          let paid = false, paid_at = "", paid_by = "";
-          try {
-            const parsed = JSON.parse(r.data_json);
-            final_decision = parsed.final_decision || "";
-            doc_type = parsed.doc_type || "bank";
-            auditor = parsed.auditor || "";
-            paid = parsed.paid === true;
-            paid_at = parsed.paid_at || "";
-            paid_by = parsed.paid_by || "";
-          } catch {}
-          return {
-            id: r.id,
-            label: r.label,
-            notes: r.notes,
-            data_json: r.data_json,
-            created_at: new Date(r.created_at).toLocaleString(),
-            ts: new Date(r.created_at).getTime(),
-            owner: r.user_id,
-            delete_requested_at: r.delete_requested_at,
-            delete_requested_by: r.delete_requested_by,
-            final_decision,
-            doc_type,
-            auditor,
-            paid,
-            paid_at,
-            paid_by,
-            remote: true,
-          };
-        }));
+        const remoteRows = await listSnapshotsRemote(search);
+        // Local-only snapshots (saved offline or not yet synced) must stay
+        // searchable too, so the cloud list is merged with the local one.
+        let localRows: HistoryEntry[] = [];
+        try { localRows = await invoke<HistoryEntry[]>("list_history", { search }); } catch {}
+        setHistoryList(mergeRows(remoteRows, localRows));
       } catch (e) {
         console.error("listSnapshotsRemote failed", e);
         try {
           const list = await invoke<HistoryEntry[]>("list_history", { search });
-          setHistoryList(list.map(h => {
-            let final_decision = "";
-            let doc_type = "bank";
-            let auditor = "";
-            let paid = false, paid_at = "", paid_by = "";
-            try {
-              const parsed = JSON.parse(h.data_json || "{}");
-              final_decision = parsed.final_decision || "";
-              doc_type = parsed.doc_type || "bank";
-              auditor = parsed.auditor || "";
-              paid = parsed.paid === true;
-              paid_at = parsed.paid_at || "";
-              paid_by = parsed.paid_by || "";
-            } catch {}
-            return { ...h, final_decision, doc_type, auditor, paid, paid_at, paid_by, remote: false, ts: snapshotTs(h.created_at) };
-          }));
+          setHistoryList(list.map(mapLocal));
         } catch (e2) {
           console.error("list_history fallback failed", e2);
           setHistoryList([]);
@@ -4547,22 +4570,7 @@ function App() {
     } else {
       try {
         const list = await invoke<HistoryEntry[]>("list_history", { search });
-        setHistoryList(list.map(h => {
-          let final_decision = "";
-          let doc_type = "bank";
-          let auditor = "";
-          let paid = false, paid_at = "", paid_by = "";
-          try {
-            const parsed = JSON.parse(h.data_json || "{}");
-            final_decision = parsed.final_decision || "";
-            doc_type = parsed.doc_type || "bank";
-            auditor = parsed.auditor || "";
-            paid = parsed.paid === true;
-            paid_at = parsed.paid_at || "";
-            paid_by = parsed.paid_by || "";
-          } catch {}
-          return { ...h, final_decision, doc_type, auditor, paid, paid_at, paid_by, remote: false, ts: snapshotTs(h.created_at) };
-        }));
+        setHistoryList(list.map(mapLocal));
       } catch (e) {
         console.error("list_history failed", e);
         setHistoryList([]);
@@ -6198,6 +6206,30 @@ function App() {
     try { localStorage.setItem("wht_certs", JSON.stringify(map)); } catch {}
   };
 
+  // Warm the datasets that power the sidebar badges and quick search so they
+  // are populated without having to open each tab first.
+  const warmDataSources = useCallback(() => {
+    if (!dbReady) return;
+    if (historyList.length === 0 && savedDocsIndex.length === 0) void loadHistoryList("", false);
+    if (supplierData.length === 0) {
+      void Promise.all([loadManualSuppliers(), loadWhtCerts()]).then(() => loadSuppliersData(false));
+    }
+    if (poolList.length === 0) void loadPool(false);
+    if (deStats.total === 0) {
+      void loadDailyEntries([], false, "", "", deLimit);
+      void loadDeFiles();
+    }
+  }, [dbReady, historyList.length, savedDocsIndex.length, supplierData.length, poolList.length, deStats.total, deLimit]);
+
+  // Background warm-up after first paint so startup stays responsive.
+  const warmedDataRef = useRef(false);
+  useEffect(() => {
+    if (!dbReady || warmedDataRef.current) return;
+    warmedDataRef.current = true;
+    const id = setTimeout(() => warmDataSources(), 1200);
+    return () => clearTimeout(id);
+  }, [dbReady, warmDataSources]);
+
   const defaultCertDate = () => `${new Date().getFullYear()}-12-31`;
 
   const certStatus = (taxId: string): { level: "valid" | "soon" | "expired" | "missing"; validUntil: string } => {
@@ -6284,7 +6316,8 @@ function App() {
       }
       const seen = new Set<string>();
       const merged: any[] = [];
-      for (const r of [...remote, ...local]) {
+      const sources: Array<[any[], boolean]> = [[remote, true], [local, false]];
+      for (const [rows, isRemote] of sources) for (const r of rows) {
         const label = r.label || "";
         if (!label || seen.has(label)) continue;
         seen.add(label);
@@ -6328,7 +6361,7 @@ function App() {
         const whtFree = p.doc_type === "import"
           ? ((p.import_entries || []).some((e: any) => e.free_wht) || p.checklist?.check_wht_cert?.s === "pass") && !importWhtApplied
           : (p.checklist?.check_wht_cert?.s === "pass" || !!p.check_wht_cert) && !bankWhtApplied;
-        merged.push({ label, doc_type: p.doc_type || "bank", invoices, sellers: Array.from(sellers), taxIds: Array.from(taxIds), remainder_of: p.remainder_of || "", final_decision: p.final_decision || "", paid: p.paid === true, created_at: r.created_at || "", whtFree });
+        merged.push({ id: r.id, remote: isRemote, label, doc_type: p.doc_type || "bank", invoices, sellers: Array.from(sellers), taxIds: Array.from(taxIds), remainder_of: p.remainder_of || "", final_decision: p.final_decision || "", paid: p.paid === true, created_at: r.created_at || "", whtFree });
       }
       setSavedDocsIndex(merged);
     } catch {}
@@ -7588,7 +7621,16 @@ function App() {
       hay: string;
     }> = [];
 
-    const docsSource = (historyList && historyList.length > 0 ? historyList : savedDocsIndex).slice(0, 120);
+    const docsByLabel = new Map<string, any>();
+    for (const d of (historyList || []) as any[]) {
+      const label = String(d.label || "").trim();
+      if (label) docsByLabel.set(label, d);
+    }
+    for (const d of (savedDocsIndex || []) as any[]) {
+      const label = String(d.label || "").trim();
+      if (label && !docsByLabel.has(label)) docsByLabel.set(label, d);
+    }
+    const docsSource = Array.from(docsByLabel.values());
     for (const d of docsSource as any[]) {
       const label = String(d.label || d.doc_serial || "").trim();
       if (!label) continue;
@@ -7625,7 +7667,7 @@ function App() {
       });
     }
 
-    for (const s of (supplierData || []).slice(0, 120) as any[]) {
+    for (const s of (supplierData || []) as any[]) {
       const name = String(s.name || s.poolName || s.taxId || "").trim();
       const taxId = String(s.taxId || "").trim();
       if (!name && !taxId) continue;
@@ -7644,7 +7686,7 @@ function App() {
       });
     }
 
-    for (const p of (poolList || []).slice(0, 120) as any[]) {
+    for (const p of (poolList || []) as any[]) {
       const inv = String(p.invoice_id || p.id || "").trim();
       if (!inv) continue;
       const company = String(p.company_name || p.seller_name || "").trim();
@@ -7713,7 +7755,7 @@ function App() {
 
   useEffect(() => {
     if (!quickSearchOpen) return;
-    if (historyList.length === 0) void loadHistoryList("", false);
+    warmDataSources();
   }, [quickSearchOpen]);
 
   useEffect(() => {
