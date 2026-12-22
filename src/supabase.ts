@@ -126,6 +126,17 @@ function isMissingSummaryError(e: any): boolean {
   return /summary/i.test(msg) && /(column|schema cache|does not exist)/i.test(msg);
 }
 
+function summaryLooksValid(value: any): boolean {
+  let obj = value;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return false; }
+  }
+  return !!obj && typeof obj === "object" && !Array.isArray(obj)
+    && typeof obj.doc_type === "string"
+    && Object.prototype.hasOwnProperty.call(obj, "paid")
+    && Object.prototype.hasOwnProperty.call(obj, "final_decision");
+}
+
 /**
  * Snapshot rows carrying only lightweight summary metadata (no data_json).
  * Falls back to `listSnapshotsRemote` when the summary migration is missing.
@@ -152,7 +163,14 @@ export async function listSnapshotSummariesRemote(search?: string, includeTrash 
     });
   };
   try {
-    return await fetchAllPooled(build);
+    const rows = await fetchAllPooled(build);
+    // A trigger/backfill can fail on an unusual payload and leave `{v:1}` behind.
+    // Detect that shape and fall back to full rows so the UI never loses import
+    // type, paid flags or audit decisions.
+    if (rows.length > 0 && rows.some((r) => !summaryLooksValid(r.summary))) {
+      return listSnapshotsRemote(search, includeTrash);
+    }
+    return rows;
   } catch (e) {
     if (isMissingSummaryError(e)) {
       snapshotSummaryUnsupported = true;

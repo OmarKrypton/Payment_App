@@ -1252,10 +1252,20 @@ const normalizeSnapshotSummary = (raw: any): SnapshotSummary => {
   };
 };
 
+const isUsableSnapshotSummary = (raw: any): boolean => {
+  let obj = raw;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return false; }
+  }
+  return !!obj && typeof obj === "object" && !Array.isArray(obj)
+    && typeof obj.doc_type === "string"
+    && Object.prototype.hasOwnProperty.call(obj, "paid")
+    && Object.prototype.hasOwnProperty.call(obj, "final_decision");
+};
+
 const resolveSnapshotSummary = (row: any): SnapshotSummary => {
   const raw = row?.summary;
-  const hasSummary = raw != null && (typeof raw === "string" ? raw.trim().length > 0 : typeof raw === "object" && Object.keys(raw).length > 0);
-  if (hasSummary) return normalizeSnapshotSummary(raw);
+  if (isUsableSnapshotSummary(raw)) return normalizeSnapshotSummary(raw);
   if (row?.data_json) {
     try { return buildSnapshotSummary(JSON.parse(row.data_json)); } catch {}
   }

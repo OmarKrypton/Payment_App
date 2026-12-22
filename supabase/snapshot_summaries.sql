@@ -75,6 +75,19 @@ declare
   cur text;
   draft_no jsonb;
 begin
+  -- `snapshots.data_json` may be a text column (JSON text) or a jsonb column
+  -- written by an older client as a JSON *string* scalar. Unwrap string
+  -- scalars until we reach the actual document object.
+  begin
+    while jsonb_typeof(p) = 'string' loop
+      p := (p #>> '{}')::jsonb;
+    end loop;
+  exception when others then
+    p := '{}'::jsonb;
+  end;
+  if jsonb_typeof(p) is distinct from 'object' then
+    p := '{}'::jsonb;
+  end if;
   doc_type := coalesce(nullif(public.snapshot_text(p->'doc_type'), ''), 'bank');
   is_import := doc_type = 'import';
   entries := case when jsonb_typeof(p->'import_entries') = 'array' then p->'import_entries' else '[]'::jsonb end;
@@ -241,7 +254,9 @@ create trigger trg_snapshots_summary
 do $$
 declare r record;
 begin
-  for r in select id, data_json from public.snapshots where summary is null loop
+  -- Recompute every existing row (not just NULL summaries): earlier versions of
+  -- this migration could leave a valid-looking but empty summary behind.
+  for r in select id, data_json from public.snapshots loop
     begin
       update public.snapshots
         set summary = public.build_snapshot_summary(r.data_json::jsonb)
