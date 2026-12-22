@@ -596,21 +596,13 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
     };
     if (isImport) {
       (p.import_entries || []).forEach((e: any) => {
-        // The seller tax id is derived from the service name (what the user sees
-        // and types). The stored entry.seller_tax_id is hidden and can be stale or
-        // captured from the wrong pool invoice, so it is only trusted for entries
-        // actually attached to a pool invoice.
-        const fromName = extractTaxIdFromName(e.service_name || "");
-        const attached = !!(e.attached_invoice || e.attached_uuid);
-        const fromField = attached ? String(e.seller_tax_id || "").trim() : "";
-        const taxId = (fromName || fromField).trim();
+        // The attached pool invoice's seller is authoritative. A stray
+        // "TAX ID: …" typed inside the service name (left over from a copied
+        // line, or from another supplier) must never re-attribute the entry —
+        // and its WHT-free flag — to an unrelated supplier.
+        const taxId = resolveImportEntrySeller(e, pool).trim();
         if (!taxId) return;
-        const entryTax = (x: any) => {
-          const fromName = extractTaxIdFromName(x.service_name || "");
-          const attached = !!(x.attached_invoice || x.attached_uuid);
-          const fromField = attached ? String(x.seller_tax_id || "").trim() : "";
-          return taxIdDigits(fromName || fromField);
-        };
+        const entryTax = (x: any) => taxIdDigits(resolveImportEntrySeller(x, pool));
         const docEntries = (p.import_entries || []).filter((x: any) => entryTax(x) === taxIdDigits(taxId));
         const entryRates = docEntries.filter((x: any) => !x.free_wht).map((x: any) => positiveWhtRate(x.wht_rate)).filter(Boolean);
         const importWhtRate = summarizeWhtRates(entryRates) || (docEntries.length > 0 ? "0%" : "—");
@@ -1222,7 +1214,11 @@ const buildSnapshotSummary = (input: any): SnapshotSummary => {
         const name = String(e.company_name).trim();
         if (name) addUnique(sellers, name);
       }
-      const sid = extractTaxIdFromName(String(e.service_name || "")) || e.seller_tax_id;
+      // Attached entries belong to the claimed invoice's seller; a stray
+      // "TAX ID: …" in the service name must not re-attribute the line.
+      const sid = (e.attached_invoice || e.attached_uuid)
+        ? (String(e.seller_tax_id || "").trim() || extractTaxIdFromName(String(e.service_name || "")))
+        : (extractTaxIdFromName(String(e.service_name || "")) || String(e.seller_tax_id || "").trim());
       if (sid) addUnique(taxIds, String(sid).trim());
     }
   } else {
@@ -1432,6 +1428,48 @@ const serviceNameContainsInvoice = (serviceName: string, invoiceId: string): boo
     if (!c) return false;
     return c === invNorm || (invNorm.length >= 4 && (c.endsWith(invNorm) || c.startsWith(invNorm)));
   });
+};
+
+// Resolve the seller of an import entry against the invoice pool. For entries
+// attached to a pool invoice, that invoice's seller is authoritative — a stray
+// "TAX ID: …" typed inside the service name must never re-attribute the line
+// to another supplier. Priority: exact UUID → invoice id whose seller agrees
+// with the stored field → unique invoice-id match → stored field → name tax id.
+// Unattached free-text entries keep using the tax id parsed from the name.
+const poolRowForImportEntry = (e: any, pool: any[]): any | null => {
+  if (!e) return null;
+  const eu = String(e.attached_uuid || "").trim();
+  if (eu) {
+    const byUuid = pool.find(p => String(p?.uuid || "").trim() === eu);
+    if (byUuid) return byUuid;
+  }
+  const inv = String(e.attached_invoice || "").trim();
+  if (!inv) return null;
+  const candidates = pool.filter(p => String(p?.invoice_id || "").trim() === inv);
+  if (candidates.length === 0) {
+    if (!serviceNameContainsInvoice(e.service_name || "", inv)) return null;
+  }
+  const es = String(e.seller_tax_id || "").trim();
+  if (es) {
+    const agreeing = candidates.find(p => String(p?.seller_tax_id || "").trim() === es);
+    if (agreeing) return agreeing;
+  }
+  if (candidates.length === 1) return candidates[0];
+  return null;
+};
+
+const resolveImportEntrySeller = (e: any, pool: any[]): string => {
+  if (!e) return "";
+  const attached = !!(e.attached_invoice || e.attached_uuid);
+  const field = String(e.seller_tax_id || "").trim();
+  if (attached) {
+    const row = poolRowForImportEntry(e, pool);
+    const fromPool = String(row?.seller_tax_id || "").trim();
+    if (fromPool) return fromPool;
+    if (field) return field;
+    return extractTaxIdFromName(e.service_name || "");
+  }
+  return String(extractTaxIdFromName(e.service_name || "") || field).trim();
 };
 
 // The seller tax id an import entry belongs to (explicit, or embedded in the name).
@@ -2855,10 +2893,13 @@ function App() {
 
   const sellerTaxForService = (serviceName: string): string => {
     const name = serviceName || "";
-    const found = poolList.find((p: any) =>
+    // Invoice ids repeat across suppliers ("61"), so a substring guess is only
+    // safe when exactly one pool invoice matches the name.
+    const found = poolList.filter((p: any) =>
       p.invoice_id && name.toUpperCase().includes((p.invoice_id).toUpperCase())
     );
-    return found?.seller_tax_id || "";
+    if (found.length !== 1) return "";
+    return found[0]?.seller_tax_id || "";
   };
 
   const addImportEntry = () => {
@@ -2870,10 +2911,10 @@ function App() {
     const value = k === "provider_code" ? normalizeProviderCode(v) : v;
     updateNested("import_entries", i, k, value);
     const entry = { ...(formRef.current.import_entries ?? [])[i], [k]: value };
-    if (k === "service_name") {
-      // Derive the seller tax id from the typed service name (or a pool match).
-      // Update whenever we find an id: an earlier keystroke may have captured a
-      // truncated id, so we must keep following the finished value.
+    if (k === "service_name" && !entry.attached_invoice && !entry.attached_uuid) {
+      // Derive the seller tax id from the typed service name (or a pool match),
+      // but only for free-text entries. Attached entries belong to their claimed
+      // invoice's seller and must never be re-attributed by editing the label.
       const fromName = extractTaxIdFromName(v);
       const fromPool = sellerTaxForService(v);
       const candidate = fromName || fromPool;
@@ -5746,7 +5787,14 @@ function App() {
         });
         if (match) {
           changed = true;
-          return { ...e, attached_invoice: match.invoice_id, attached_uuid: match.uuid || "" };
+          // Attach and repair the hidden seller with the claimed invoice's
+          // authoritative one, so suppliers overview never mis-attributes.
+          return {
+            ...e,
+            attached_invoice: match.invoice_id,
+            attached_uuid: match.uuid || "",
+            seller_tax_id: match.seller_tax_id || e.seller_tax_id || "",
+          };
         }
         return e;
       });
@@ -7239,7 +7287,9 @@ function App() {
       ...e,
       attached_invoice: p.invoice_id,
       attached_uuid: p.uuid || "",
-      seller_tax_id: e.seller_tax_id || p.seller_tax_id || "",
+      // The claimed invoice's seller is authoritative — a stale hidden seller
+      // captured earlier (from the name or another invoice) must not survive.
+      seller_tax_id: p.seller_tax_id || e.seller_tax_id || "",
     });
     // Match an existing typed service entry (by attached invoice or invoice id in
     // the service name). If found, just attach the pill instead of adding a row.
@@ -7295,7 +7345,8 @@ function App() {
           ...same,
           attached_invoice: p.invoice_id,
           attached_uuid: p.uuid || "",
-          seller_tax_id: same.seller_tax_id || p.seller_tax_id || "",
+          // The claimed invoice's seller wins over any stale hidden seller.
+          seller_tax_id: p.seller_tax_id || same.seller_tax_id || "",
           ...creditMetaForPool(p),
         };
         toClaim.push(p);
@@ -8115,7 +8166,11 @@ function App() {
           (parsed.import_entries || []).forEach((e: any) => {
             if (e.attached_invoice) invSet.add(e.attached_invoice);
             if (e.company_name) coSet.add(e.company_name);
-            const tax = extractTaxIdFromName(e.service_name) || e.seller_tax_id;
+            // Attached entries belong to the claimed invoice's seller; a stray
+            // "TAX ID: …" in the service name must not re-attribute the line.
+            const tax = (e.attached_invoice || e.attached_uuid)
+              ? (String(e.seller_tax_id || "").trim() || extractTaxIdFromName(e.service_name))
+              : (extractTaxIdFromName(e.service_name) || String(e.seller_tax_id || "").trim());
             if (tax) taxSet.add(tax);
           });
         } else {

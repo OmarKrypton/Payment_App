@@ -111,9 +111,19 @@ begin
           sellers := sellers || to_jsonb(name);
         end if;
       end if;
-      sid := public.snapshot_tax_id(public.snapshot_text(e->'service_name'));
-      if (sid is null or sid = '') and public.snapshot_truthy(e->'seller_tax_id') then
-        sid := btrim(public.snapshot_text(e->'seller_tax_id'));
+      -- For attached entries the claimed invoice's seller is authoritative: a
+      -- stray "TAX ID: …" typed inside the service name must never
+      -- re-attribute the line to another supplier.
+      if public.snapshot_truthy(e->'attached_invoice') or public.snapshot_truthy(e->'attached_uuid') then
+        sid := nullif(btrim(public.snapshot_text(e->'seller_tax_id')), '');
+        if sid is null then
+          sid := public.snapshot_tax_id(public.snapshot_text(e->'service_name'));
+        end if;
+      else
+        sid := public.snapshot_tax_id(public.snapshot_text(e->'service_name'));
+        if sid is null then
+          sid := nullif(btrim(public.snapshot_text(e->'seller_tax_id')), '');
+        end if;
       end if;
       if sid is not null and sid <> '' and not (tax_ids ? sid) then
         tax_ids := tax_ids || to_jsonb(sid);

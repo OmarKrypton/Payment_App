@@ -122,10 +122,19 @@ pub fn snapshot_summary(data_json: &str) -> Value {
                 if truthy(e.get("company_name")) {
                     add_unique(&mut sellers, field_trimmed(e, "company_name"));
                 }
-                if let Some(sid) = extract_tax_id_from_name(&field_str(e, "service_name")) {
+                // For attached entries the claimed invoice's seller is
+                // authoritative: a stray "TAX ID: …" typed inside the service
+                // name must never re-attribute the line to another supplier.
+                let attached = truthy(e.get("attached_invoice")) || truthy(e.get("attached_uuid"));
+                let seller_field = field_trimmed(e, "seller_tax_id");
+                let name_tax = extract_tax_id_from_name(&field_str(e, "service_name"));
+                let sid = if attached {
+                    if seller_field.is_empty() { name_tax } else { Some(seller_field) }
+                } else {
+                    name_tax.or(if seller_field.is_empty() { None } else { Some(seller_field) })
+                };
+                if let Some(sid) = sid {
                     add_unique(&mut tax_ids, sid);
-                } else if truthy(e.get("seller_tax_id")) {
-                    add_unique(&mut tax_ids, field_trimmed(e, "seller_tax_id"));
                 }
             }
         }
@@ -1061,6 +1070,7 @@ pub struct PoolSupplierRow {
     pub invoice_id: String,
     pub seller_tax_id: String,
     pub seller_name: String,
+    pub uuid: String,
     pub doc_status: String,
     pub net_amount: f64,
     pub total_vat: f64,
@@ -1069,7 +1079,7 @@ pub struct PoolSupplierRow {
 
 pub fn list_pool_supplier_rows(conn: &Connection) -> Result<Vec<PoolSupplierRow>, String> {
     let mut stmt = conn
-        .prepare("SELECT invoice_id, seller_tax_id, seller_name, doc_status, net_amount, total_vat, lines_json, doc_kind FROM eta_invoices WHERE UPPER(COALESCE(doc_kind, '')) <> 'C'")
+        .prepare("SELECT invoice_id, seller_tax_id, seller_name, uuid, doc_status, net_amount, total_vat, lines_json, doc_kind FROM eta_invoices WHERE UPPER(COALESCE(doc_kind, '')) <> 'C'")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -1107,12 +1117,13 @@ pub fn list_pool_supplier_rows(conn: &Connection) -> Result<Vec<PoolSupplierRow>
                 invoice_id: r.get(0)?,
                 seller_tax_id: r.get(1)?,
                 seller_name: r.get(2)?,
+                uuid: r.get(3)?,
                 doc_status: {
-                    let s: String = r.get(3)?;
+                    let s: String = r.get(4)?;
                     if s.is_empty() { "Valid".to_string() } else { s }
                 },
-                net_amount: r.get(4)?,
-                total_vat: r.get(5)?,
+                net_amount: r.get(5)?,
+                total_vat: r.get(6)?,
                 rated_lines,
             })
         })
@@ -2447,5 +2458,29 @@ mod snapshot_trash_tests {
         assert_eq!(s["invoices"][0]["no"], json!("INV-9"));
         assert_eq!(s["tax_ids"], json!(["123456789"]));
         assert_eq!(s["sellers"], json!(["Co"]));
+    }
+
+    #[test]
+    fn attached_entry_seller_wins_over_name_tax_id() {
+        // A claimed (attached) entry belongs to its invoice's seller even when
+        // the typed service name carries a *different* supplier's tax id.
+        let sum = snapshot_summary(
+            r#"{"doc_type":"import","import_entries":[
+                {"service_name":"B1 Freight TAX ID: 999999999 Inv: EGSX-1","attached_invoice":"EGSX-1","seller_tax_id":"111111111","amount":10},
+                {"service_name":"A2 Customs TAX ID: 888888888","seller_tax_id":"","amount":4}
+            ]}"#,
+        );
+        assert_eq!(sum["tax_ids"], json!(["111111111", "888888888"]));
+        assert_eq!(sum["invoices"][0]["seller"], json!("111111111"));
+    }
+
+    #[test]
+    fn unattached_entry_keeps_name_tax_id() {
+        let sum = snapshot_summary(
+            r#"{"doc_type":"import","import_entries":[
+                {"service_name":"B1 Freight TAX ID: 999999999","seller_tax_id":"777777777","amount":10}
+            ]}"#,
+        );
+        assert_eq!(sum["tax_ids"], json!(["999999999"]));
     }
 }
