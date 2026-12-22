@@ -222,7 +222,8 @@ mod tests {
         data.import_commercial_rate = "50".into();
         data.import_costs = vec![ImportCostRow { name: "Freight".into(), amount: "500".into() }];
         data.import_entries = vec![ImportEntry {
-            service_name: "A1 Transport".into(),
+            provider_code: "A1".into(),
+            service_name: "Transport".into(),
             amount: "10".into(),
             rate: "5".into(),
             free_wht: false,

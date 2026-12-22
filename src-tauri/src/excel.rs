@@ -2,6 +2,8 @@ use crate::models::{CalcResult, FormData, ImportEntry};
 use rust_xlsxwriter::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use regex::Regex;
+use std::sync::OnceLock;
 
 /// Document currency of a bank voucher. Older snapshots may not carry the
 /// field at all, so treat a blank value as EGP.
@@ -595,7 +597,14 @@ pub fn export_excel(data: &FormData, computed: &CalcResult, path: &str) -> Resul
                     egp_incl_vat += amt + vat;
                 }
             }
-            sheet3.write_with_format(r3, 0, &entry.service_name, &normal_fmt)
+            let code = entry.provider_code.trim();
+            let service = entry.service_name.trim();
+            let service_label = match (code.is_empty(), service.is_empty()) {
+                (true, _) => entry.service_name.clone(),
+                (false, true) => code.to_string(),
+                (false, false) => format!("{} - {}", code, service),
+            };
+            sheet3.write_with_format(r3, 0, service_label.as_str(), &normal_fmt)
                 .map_err(|e| e.to_string())?;
             sheet3.write_with_format(r3, 1, amt, &val_fmt)
                 .map_err(|e| e.to_string())?;
@@ -728,16 +737,49 @@ fn has_nine_digit_after_tax_id(name: &str) -> bool {
     false
 }
 
-// Leading provider code, e.g. "A1" / "A 1" / "A-1" -> 'A'.
+// Explicit provider code, e.g. "A1", "A 1", "A-1" -> 'A'.
+fn provider_code_letter(raw: &str) -> Option<char> {
+    let compact: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_' && *c != '.')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let mut chars = compact.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(letter)
+}
+
+fn re_provider_code_lead() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^\s*([A-Za-z])\s*[-_.]?\s*\d+(?:[\s\-–—:.,)]|$)").unwrap())
+}
+
+fn re_provider_code_trail() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*\d+\s*\)?\s*$").unwrap())
+}
+
+// Legacy provider code stored at the start or end of the service name,
+// e.g. "A1 - Transport" / "Transport - A1" / "Transport (B2)".
 fn import_code_letter(name: &str) -> Option<char> {
-    let bytes = name.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() { return None; }
-    let letter = (bytes[i] as char).to_ascii_uppercase();
-    let mut j = i + 1;
-    while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'-' || bytes[j] == b'.') { j += 1; }
-    if j < bytes.len() && bytes[j].is_ascii_digit() { Some(letter) } else { None }
+    if let Some(caps) = re_provider_code_lead().captures(name) {
+        return caps.get(1).and_then(|m| m.as_str().chars().next()).map(|c| c.to_ascii_uppercase());
+    }
+    if let Some(caps) = re_provider_code_trail().captures(name) {
+        return caps.get(1).and_then(|m| m.as_str().chars().next()).map(|c| c.to_ascii_uppercase());
+    }
+    None
+}
+
+fn import_provider_code_letter(e: &ImportEntry) -> Option<char> {
+    provider_code_letter(&e.provider_code).or_else(|| import_code_letter(&e.service_name))
 }
 
 // Lines never part of the EGP/USD split, whatever their code or tax id
@@ -772,16 +814,16 @@ fn import_entry_has_tax_id(e: &ImportEntry) -> bool {
     attached && has_nine_digit_run(&e.seller_tax_id)
 }
 
-// Mirror of the app rule: an A–D provider code wins; Nafeza / Commercial /
-// Form 4-6 are always excluded; otherwise the line is included only when it
-// carries a 9-digit tax id.
+// Mirror of the app rule: an explicit or legacy A–D provider code includes the
+// line; E and above exclude it even with a tax id; Nafeza / Commercial / Form
+// 4-6 are always excluded; lines with no code fall back to carrying a tax id.
 fn import_split_included(e: &ImportEntry) -> bool {
     if e.exclude_split { return false; }
     if import_split_excluded_name(&e.service_name) {
         return false;
     }
-    if matches!(import_code_letter(&e.service_name), Some(c) if c <= 'D') {
-        return true;
+    if let Some(code) = import_provider_code_letter(e) {
+        return code <= 'D';
     }
     import_entry_has_tax_id(e)
 }
@@ -1038,6 +1080,7 @@ mod import_split_tests {
 
     fn entry(name: &str, seller_tax_id: &str, attached_invoice: &str) -> ImportEntry {
         ImportEntry {
+            provider_code: String::new(),
             service_name: name.into(),
             amount: "100".into(),
             rate: "".into(),
@@ -1082,5 +1125,26 @@ mod import_split_tests {
         assert!(import_split_included(&entry("Random service", "616256493", "25573853707")));
         assert!(!import_split_included(&entry("Random service", "1234567890", "25573853707")));
         assert!(!import_split_included(&entry("Random service", "123456789A", "25573853707")));
+    }
+
+    #[test]
+    fn explicit_and_trailing_provider_codes_control_the_split() {
+        let mut explicit = entry("Transport", "", "");
+        explicit.provider_code = "B3".into();
+        assert!(import_split_included(&explicit));
+
+        let mut explicit_e = entry("Service Provider", "616256493", "25573853707");
+        explicit_e.provider_code = "E1".into();
+        assert!(!import_split_included(&explicit_e), "E code must exclude even with a tax id");
+
+        // Explicit column value wins over any legacy code left in the name.
+        let mut override_legacy = entry("E1 Transport", "", "");
+        override_legacy.provider_code = "A2".into();
+        assert!(import_split_included(&override_legacy));
+
+        assert!(import_split_included(&entry("Transport - A1", "", "")));
+        assert!(import_split_included(&entry("Transport (B2)", "", "")));
+        assert!(!import_split_included(&entry("Service E1", "616256493", "25573853707")));
+        assert!(!import_split_included(&entry("Service - D1 Nafeza", "", "")));
     }
 }

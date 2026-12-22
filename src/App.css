@@ -2507,7 +2507,7 @@ body {
 .prov-table { overflow-x: auto; }
 .prov-row {
   display: grid;
-  grid-template-columns: minmax(200px, 1.6fr) 104px 92px 46px 72px 72px 46px 96px 96px 104px 104px 30px;
+  grid-template-columns: 52px minmax(200px, 1.6fr) 104px 92px 46px 72px 72px 46px 96px 96px 104px 104px 30px;
   gap: 6px; align-items: center; padding: 6px 2px; border-top: 1px solid var(--border);
 }
 .prov-head { border-top: 0; padding-top: 0; padding-bottom: 4px; }
@@ -2518,6 +2518,7 @@ body {
 .prov-svc .attached-pill { flex: none; }
 .prov-input { border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-primary); background: var(--bg-input); width: 100%; min-width: 0; text-align: right; }
 .prov-input.l { text-align: left; }
+.prov-code { text-align: center; text-transform: uppercase; font-weight: 800; letter-spacing: 0.02em; padding: 6px 4px; }
 .prov-input:focus { outline: none; border-color: var(--border-focus); background: #fff; }
 .prov-sel { border: 1px solid var(--border); border-radius: 7px; padding: 6px 4px; font-size: 11px; background: var(--bg-input); color: var(--text-primary); width: 100%; min-width: 0; }
 .prov-chk { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }

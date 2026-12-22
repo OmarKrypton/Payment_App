@@ -291,6 +291,8 @@ pub struct ImportCostRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportEntry {
+    #[serde(default)]
+    pub provider_code: String,
     pub service_name: String,
     pub amount: String,
     #[serde(default)]

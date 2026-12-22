@@ -28,6 +28,7 @@ interface RateRow {
 }
 
 interface ImportEntry {
+  provider_code?: string;
   service_name: string;
   amount: string;
   rate: string;
@@ -257,13 +258,61 @@ const extractTaxIdFromName = (name: string): string => {
   return m ? m[1] : "";
 };
 
-// Import service providers are coded A1, A2, B1, C1, … D1, D2. A line counts as
-// a service provider (and so is included in the EGP/USD summary) when it carries
-// a 9-digit tax id — with or without the code — or uses a code up to D.
-const importCodeLetter = (name: string): string => {
-  const m = /^\s*([A-Za-z])\s*[-.]?\s*\d/.exec(name || "");
-  return m ? m[1].toUpperCase() : "";
+// Import service providers are coded A1, A2, B1, C1, … in a dedicated column.
+// A–D lines count as service providers (and so feed the EGP/USD summary); E and
+// above (e.g. Nafeza) do not, even when they carry a tax id. Legacy snapshots
+// stored the code at the start or end of the service name; read it for
+// backwards compatibility and move it into the column when a document loads.
+const normalizeProviderCode = (raw: any): string => {
+  const s = String(raw ?? "").trim().toUpperCase();
+  if (!s) return "";
+  const compact = s.replace(/[\s._-]+/g, "");
+  if (/^[A-Z]\d*$/.test(compact)) return compact;
+  const embedded = /(?:^|[^A-Z0-9])([A-Z])\s*[-_.]?\s*(\d+)(?=[^0-9]|$)/.exec(s);
+  if (embedded) return `${embedded[1]}${embedded[2]}`;
+  return s.slice(0, 8);
 };
+const parseLegacyProviderCode = (name: string): { code: string; name: string } => {
+  const raw = String(name || "");
+  if (!raw.trim()) return { code: "", name: raw };
+  const lead = /^\s*([A-Za-z])\s*[-_.]?\s*(\d+)(?=$|[\s\-–—:.,)])/.exec(raw);
+  if (lead) {
+    const rest = raw.slice(lead[0].length).replace(/^[\s\-–—:.,)]+/, "").trim();
+    return { code: `${lead[1].toUpperCase()}${lead[2]}`, name: rest || raw.trim() };
+  }
+  const trail = /(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*(\d+)\s*\)?\s*$/.exec(raw);
+  if (trail) {
+    const rest = raw.slice(0, trail.index).replace(/[\s\-–—:.,(/]+$/, "").trim();
+    return { code: `${trail[1].toUpperCase()}${trail[2]}`, name: rest || raw.trim() };
+  }
+  return { code: "", name: raw };
+};
+const importEntryProviderCode = (e: any): string => {
+  const explicit = normalizeProviderCode(e?.provider_code);
+  if (/^[A-Z]\d*$/.test(explicit)) return explicit;
+  return parseLegacyProviderCode(String(e?.service_name || "")).code;
+};
+const normalizeImportEntry = (e: any): any => {
+  if (!e || typeof e !== "object") return e;
+  let provider_code = normalizeProviderCode(e.provider_code);
+  if (!/^[A-Z]\d*$/.test(provider_code)) provider_code = "";
+  let service_name = String(e.service_name ?? "");
+  if (!provider_code) {
+    const legacy = parseLegacyProviderCode(service_name);
+    if (legacy.code) {
+      provider_code = legacy.code;
+      service_name = legacy.name;
+    }
+  }
+  if (e.provider_code === provider_code && e.service_name === service_name) return e;
+  return { ...e, provider_code, service_name };
+};
+const normalizeImportEntries = (entries: any): any[] =>
+  Array.isArray(entries) ? entries.map(normalizeImportEntry) : [];
+const withNormalizedImportEntries = (doc: any): any =>
+  doc && Array.isArray(doc.import_entries)
+    ? { ...doc, import_entries: normalizeImportEntries(doc.import_entries) }
+    : doc;
 // Lines that are never part of the EGP/USD service split, whatever their code or
 // tax id (Nafeza, Form 4/6 and the commercial invoice).
 const importSplitExcludedName = (name: string): boolean =>
@@ -275,12 +324,14 @@ const importEntryHasTaxId = (e: any): boolean => {
   const attached = !!(e?.attached_invoice || e?.attached_uuid);
   return attached && isNineDigitTaxId(e?.seller_tax_id);
 };
-const importSplitIncluded = (name: string, hasTaxId: boolean): boolean => {
-  // Exclusions win even when the line happens to start with an A–D code.
+const importSplitIncluded = (e: any): boolean => {
+  if (e?.exclude_split) return false;
+  const name = String(e?.service_name || "");
+  // Exclusions win even when the line happens to carry an A–D code.
   if (importSplitExcludedName(name)) return false; // Nafeza / Commercial / Form 4/6
-  const c = importCodeLetter(name);
-  if (c && c <= "D") return true;            // explicitly coded as a service provider
-  return hasTaxId;                            // otherwise only if it carries a tax id
+  const code = importEntryProviderCode(e);
+  if (code) return code[0] <= "D";            // explicit or legacy provider code
+  return importEntryHasTaxId(e);               // otherwise only if it carries a tax id
 };
 
 // Mirrors the Rust pool uuid rules (history.rs): a uuid is "synthetic" when it
@@ -985,8 +1036,8 @@ function Computed({ label, sub, value, highlight }: { label: string; sub?: strin
   );
 }
 
-function FastInput({ value, onChange, className, type, rows, style, placeholder }: {
-  value: string; onChange: (v: string) => void; className?: string; type?: string; rows?: number; style?: React.CSSProperties; placeholder?: string;
+function FastInput({ value, onChange, onBlur, className, type, rows, style, placeholder, maxLength }: {
+  value: string; onChange: (v: string) => void; onBlur?: (v: string) => string | void; className?: string; type?: string; rows?: number; style?: React.CSSProperties; placeholder?: string; maxLength?: number;
 }) {
   const ref = useRef<any>(null);
   useSyncedValue(ref, value);
@@ -1007,15 +1058,19 @@ function FastInput({ value, onChange, className, type, rows, style, placeholder 
       defaultValue={value}
       placeholder={placeholder}
       rows={rows}
+      maxLength={maxLength}
       style={{ resize: 'none', overflowY: 'hidden', minHeight: '32px', ...style }}
       onChange={e => { onChange(e.target.value); autoHeight(); }}
+      onBlur={onBlur ? e => { const out = onBlur(e.currentTarget.value); if (typeof out === "string") e.currentTarget.value = out; } : undefined}
       onKeyDown={e => { if (e.key === 'Escape') e.currentTarget.blur(); }}
     />;
   }
   return <input ref={ref} className={className || "field-input"} type={type || "text"} defaultValue={value}
     placeholder={placeholder}
+    maxLength={maxLength}
     style={style}
-    onChange={e => onChange(e.target.value)} />;
+    onChange={e => onChange(e.target.value)}
+    onBlur={onBlur ? e => { const out = onBlur(e.currentTarget.value); if (typeof out === "string") e.currentTarget.value = out; } : undefined} />;
 }
 
 // Numeric input that live-formats amounts with thousand separators as the
@@ -2293,7 +2348,7 @@ function App() {
   useEffect(() => {
     (async () => {
       try {
-        const cfg = await invoke<FormData>("load_config");
+        const cfg = withNormalizedImportEntries(await invoke<FormData>("load_config"));
         formRef.current = cfg;
         savedFormRef.current = cfg;
         setTab(cfg.doc_type === "import" ? "import" : "bank");
@@ -2373,7 +2428,7 @@ function App() {
   // Listen for background import completion
   useEffect(() => {
     const unlisten = listen<FormData>("import-complete", (event) => {
-      const parsed = event.payload;
+      const parsed = withNormalizedImportEntries(event.payload);
       formRef.current = parsed;
       setDocStatus("draft");
       recalc(parsed);
@@ -2777,13 +2832,14 @@ function App() {
   };
 
   const addImportEntry = () => {
-    const arr = [...(data.import_entries ?? []), { service_name: "", amount: "0.00", rate: "", free_wht: false, wht_rate: "0%", vat_rate: "14%", temp_labour: false, attached_invoice: "", seller_tax_id: "" }];
+    const arr = [...(data.import_entries ?? []), { provider_code: "", service_name: "", amount: "0.00", rate: "", free_wht: false, wht_rate: "0%", vat_rate: "14%", temp_labour: false, attached_invoice: "", seller_tax_id: "" }];
     formRef.current = { ...formRef.current, import_entries: arr };
     recalc(formRef.current);
   };
   const updImportEntry = (i: number, k: string, v: any) => {
-    updateNested("import_entries", i, k, v);
-    const entry = { ...(formRef.current.import_entries ?? [])[i], [k]: v };
+    const value = k === "provider_code" ? normalizeProviderCode(v) : v;
+    updateNested("import_entries", i, k, value);
+    const entry = { ...(formRef.current.import_entries ?? [])[i], [k]: value };
     if (k === "service_name") {
       // Derive the seller tax id from the typed service name (or a pool match).
       // Update whenever we find an id: an earlier keystroke may have captured a
@@ -2840,12 +2896,13 @@ function App() {
   const isRemainder = !!data.remainder_of;
   const availablePoolCount = poolList.filter((p: any) => p.status === "available" && poolRowUsable(p)).length;
   // EGP vs foreign-currency service split for the Import tab (shared by the
-  // summary bar and the Import tab body). Lines without an A–D code or a
-  // 9-digit tax id — and Nafeza/Commercial/Form 4–6 — are excluded.
+  // summary bar and the Import tab body). Explicit/legacy codes A–D count, E+
+  // codes and Nafeza/Commercial/Form 4–6 are excluded; uncoded lines count only
+  // when they carry a 9-digit tax id.
   const importSplit = (() => {
     let egpInclVat = 0, usdInclVat = 0, usdEgpInclVat = 0;
     for (const e of (data.import_entries ?? [])) {
-      if (e.exclude_split || !importSplitIncluded(e.service_name, importEntryHasTaxId(e))) continue;
+      if (!importSplitIncluded(e)) continue;
       const amt = toNum(e.amount);
       const rate = toNum(e.rate);
       const vatRate = parseFloat((e.vat_rate || "0%").replace('%', '')) || 0;
@@ -4284,6 +4341,7 @@ function App() {
             </div>
             <div className="prov-table">
               <div className="prov-row prov-head">
+                <div className="prov-h" style={{textAlign:'center'}} title={t("A–D 计入 EGP/USD 金额，E 及以上不计入", "A–D count in EGP/USD; E and above excluded")}>{t("代码", "Code")}</div>
                 <div className="prov-h">{t("服务名称", "Service")}</div>
                 <div className="prov-h">{t("金额", "Amount")}</div>
                 <div className="prov-h">{t("汇率", "Rate")}</div>
@@ -4308,11 +4366,28 @@ function App() {
                 const wht = e.free_wht ? 0 : Math.round(displayAmt * whtRate / 100 * 100) / 100;
                 return (
                   <div key={i} className="prov-row">
+                    <FastInput className="prov-input prov-code" value={e.provider_code || ""} placeholder="A1" maxLength={6}
+                      onChange={v => updImportEntry(i, "provider_code", v)}
+                      onBlur={v => { const code = normalizeProviderCode(v); updImportEntry(i, "provider_code", code); return code; }} />
                     <div className="prov-svc">
                       {e.attached_invoice && (
                         <span className="attached-pill" title={`${t("已附加发票", "Attached invoice")}: ${e.attached_invoice}`}>✓ {e.attached_invoice}</span>
                       )}
-                      <FastInput className="prov-input l" value={e.service_name} onChange={v => updImportEntry(i, "service_name", v)} />
+                      <FastInput className="prov-input l" value={e.service_name} onChange={v => updImportEntry(i, "service_name", v)}
+                        onBlur={v => {
+                          // If the user still typed a legacy code at the start/end of
+                          // the service name, move it into the code column.
+                          const current = (formRef.current.import_entries ?? [])[i];
+                          if (!normalizeProviderCode(current?.provider_code)) {
+                            const legacy = parseLegacyProviderCode(v);
+                            if (legacy.code) {
+                              updImportEntry(i, "provider_code", legacy.code);
+                              updImportEntry(i, "service_name", legacy.name);
+                              return legacy.name;
+                            }
+                          }
+                          return v;
+                        }} />
                     </div>
                     <NumericInput className="prov-input" value={e.amount} onChange={v => updImportEntry(i, "amount", v)} />
                     <NumericInput className="prov-input" value={e.rate} onChange={v => updImportEntry(i, "rate", v)} maxDecimals={4} style={rateVisible ? {} : {opacity: 0.5, textDecoration: 'line-through'}} />
@@ -5358,7 +5433,7 @@ function App() {
       } else {
         dataJson = await invoke<string>("load_history", { id });
       }
-      const parsed = JSON.parse(dataJson);
+      const parsed = withNormalizedImportEntries(JSON.parse(dataJson));
       if (!parsed.import_costs && (parsed.import_cost_1 !== undefined)) {
         parsed.import_costs = [
           { name: parsed.import_cost_1_label || "Foreign Cost", amount: parsed.import_cost_1 || "0.00" },
@@ -6936,6 +7011,7 @@ function App() {
     const creditVat = Math.min(offset.vat, Number(p.total_vat ?? 0));
     const creditWht = Math.min(offset.wht, Number(p.total_wht ?? 0));
     return {
+      provider_code: "",
       service_name: `${p.seller_name || p.invoice_id} ${p.invoice_id}`.trim(),
       amount: effNet.toFixed(2),
       rate: importRateForPoolInvoice(p),
