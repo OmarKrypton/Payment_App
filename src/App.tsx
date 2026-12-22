@@ -6,7 +6,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, clearPoolDeletedForDocumentRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, clearPoolDeletedForDocumentRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -1071,6 +1071,30 @@ function CollapsibleSection({ id, title, summary, summaryClass, defaultOpen = tr
   );
 }
 
+interface SnapshotInvoiceSummary {
+  no: string; amount: string; seller: string; uuid: string; currency: string; exchange_rate: number;
+}
+interface SnapshotSummary {
+  v: number;
+  doc_type: string;
+  final_decision: string;
+  auditor: string;
+  paid: boolean;
+  paid_at: string;
+  paid_by: string;
+  draft_no: number | null;
+  doc_serial: string;
+  doc_currency: string;
+  currency: string;
+  remainder_of: string;
+  tax_ids: string[];
+  sellers: string[];
+  invoices: SnapshotInvoiceSummary[];
+  wht_free: boolean;
+  val_10A: string;
+  payment_exchange_rate: string;
+}
+
 interface HistoryEntry {
   id: number; label: string; notes: string; created_at: string; owner?: string;
   delete_requested_at?: string | null; delete_requested_by?: string | null;
@@ -1078,9 +1102,195 @@ interface HistoryEntry {
   deleted_at?: string | null; deleted_by?: string | null;
   data_json?: string; final_decision?: string; doc_type?: string; auditor?: string;
   paid?: boolean; paid_at?: string; paid_by?: string;
+  /** Derived summary fields (populated from list_history_summaries). */
+  summary?: SnapshotSummary | null;
+  doc_serial?: string; doc_currency?: string; currency?: string; remainder_of?: string;
+  draft_no?: number | null; taxIds?: string[]; sellers?: string[]; invoices?: SnapshotInvoiceSummary[];
+  val_10A?: string; payment_exchange_rate?: string; whtFree?: boolean;
   /** True when the row came from Supabase (id is the remote id). */
   remote?: boolean;
   ts?: number;
+}
+
+// Build the lightweight snapshot metadata used by list views, the saved-docs
+// index and quick search without loading the full document again. Keep this in
+// sync with history.rs::snapshot_summary and supabase/snapshot_summaries.sql.
+const buildSnapshotSummary = (input: any): SnapshotSummary => {
+  const p = input && typeof input === "object" ? input : {};
+  const rawDocType = String(p.doc_type || "");
+  const docType = rawDocType || "bank";
+  const isImport = docType === "import";
+  const invoices: SnapshotInvoiceSummary[] = [];
+  const sellers: string[] = [];
+  const taxIds: string[] = [];
+  const addUnique = (list: string[], value: string) => {
+    if (value && !list.includes(value)) list.push(value);
+  };
+  const text = (v: any) => (v == null ? "" : String(v));
+  if (isImport) {
+    for (const e of (Array.isArray(p.import_entries) ? p.import_entries : [])) {
+      if (!e || typeof e !== "object") continue;
+      if (e.attached_invoice) invoices.push({
+        no: text(e.attached_invoice),
+        amount: text(e.amount),
+        seller: String(e.seller_tax_id || "").trim(),
+        uuid: String(e.attached_uuid || "").trim(),
+        currency: String(e.currency || "").trim(),
+        exchange_rate: Number(e.exchange_rate) || 0,
+      });
+      if (e.company_name) {
+        const name = String(e.company_name).trim();
+        if (name) addUnique(sellers, name);
+      }
+      const sid = extractTaxIdFromName(String(e.service_name || "")) || e.seller_tax_id;
+      if (sid) addUnique(taxIds, String(sid).trim());
+    }
+  } else {
+    for (const id of (Array.isArray(p.seller_tax_ids) ? p.seller_tax_ids : [])) {
+      if (id) addUnique(taxIds, String(id).trim());
+    }
+    if (p.seller_tax_id) addUnique(taxIds, String(p.seller_tax_id).trim());
+    for (const inv of (Array.isArray(p.invoices) ? p.invoices : [])) {
+      if (!inv || typeof inv !== "object") continue;
+      if (inv.invoice_no) invoices.push({
+        no: text(inv.invoice_no),
+        amount: text(inv.amount),
+        seller: String(inv.seller_tax_id || "").trim(),
+        uuid: String(inv.attached_uuid || "").trim(),
+        currency: String(inv.currency || "").trim(),
+        exchange_rate: Number(inv.exchange_rate) || 0,
+      });
+      if (inv.company_name) {
+        const name = String(inv.company_name).trim();
+        if (name) addUnique(sellers, name);
+      }
+      if (inv.seller_tax_id) addUnique(taxIds, String(inv.seller_tax_id).trim());
+    }
+  }
+  const entries = Array.isArray(p.import_entries) ? p.import_entries : [];
+  const certPass = p.checklist?.check_wht_cert?.s === "pass";
+  const bankWhtApplied = !isImport && docAppliedWht(p);
+  const importWhtApplied = isImport && entries.some(importEntryAppliedWht);
+  const whtFree = isImport
+    ? ((entries.some((e: any) => !!e?.free_wht) || certPass) && !importWhtApplied)
+    : ((certPass || !!p.check_wht_cert) && !bankWhtApplied);
+  const rawCurrency = text(p.doc_currency);
+  let currency = "EGP";
+  if (rawCurrency) {
+    currency = rawCurrency.toUpperCase();
+  } else {
+    const curs = (Array.isArray(p.invoices) ? p.invoices : [])
+      .map((inv: any) => String(inv?.currency || "").toUpperCase())
+      .filter(Boolean);
+    currency = curs.find((c: string) => c !== "EGP") || "EGP";
+  }
+  const draftNo = (typeof p.draft_no === "number" && Number.isFinite(p.draft_no) && p.draft_no >= 1)
+    ? p.draft_no
+    : null;
+  return {
+    v: 1,
+    doc_type: docType,
+    final_decision: text(p.final_decision),
+    auditor: text(p.auditor),
+    paid: p.paid === true,
+    paid_at: text(p.paid_at),
+    paid_by: text(p.paid_by),
+    draft_no: draftNo,
+    doc_serial: text(p.doc_serial),
+    doc_currency: rawCurrency,
+    currency,
+    remainder_of: text(p.remainder_of),
+    tax_ids: taxIds,
+    sellers,
+    invoices,
+    wht_free: whtFree,
+    val_10A: text(p.val_10A),
+    payment_exchange_rate: text(p.payment_exchange_rate),
+  };
+};
+
+const normalizeSnapshotSummary = (raw: any): SnapshotSummary => {
+  let obj: any = raw;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { obj = null; }
+  }
+  if (!obj || typeof obj !== "object") return buildSnapshotSummary({});
+  const text = (v: any) => (v == null ? "" : String(v));
+  const invoices: SnapshotInvoiceSummary[] = Array.isArray(obj.invoices)
+    ? obj.invoices.filter((x: any) => x && typeof x === "object").map((x: any) => ({
+        no: text(x.no),
+        amount: text(x.amount),
+        seller: text(x.seller),
+        uuid: text(x.uuid),
+        currency: text(x.currency),
+        exchange_rate: Number(x.exchange_rate) || 0,
+      }))
+    : [];
+  const draftRaw = obj.draft_no;
+  const draftNo = typeof draftRaw === "number" && Number.isFinite(draftRaw) && draftRaw >= 1
+    ? draftRaw
+    : null;
+  return {
+    v: Number(obj.v) || 1,
+    doc_type: typeof obj.doc_type === "string" && obj.doc_type ? obj.doc_type : "bank",
+    final_decision: text(obj.final_decision),
+    auditor: text(obj.auditor),
+    paid: obj.paid === true,
+    paid_at: text(obj.paid_at),
+    paid_by: text(obj.paid_by),
+    draft_no: draftNo,
+    doc_serial: text(obj.doc_serial),
+    doc_currency: text(obj.doc_currency),
+    currency: typeof obj.currency === "string" && obj.currency ? obj.currency : "EGP",
+    remainder_of: text(obj.remainder_of),
+    tax_ids: Array.isArray(obj.tax_ids) ? obj.tax_ids.map((x: any) => String(x)).filter(Boolean) : [],
+    sellers: Array.isArray(obj.sellers) ? obj.sellers.map((x: any) => String(x)).filter(Boolean) : [],
+    invoices,
+    wht_free: obj.wht_free === true,
+    val_10A: text(obj.val_10A),
+    payment_exchange_rate: text(obj.payment_exchange_rate),
+  };
+};
+
+const resolveSnapshotSummary = (row: any): SnapshotSummary => {
+  const raw = row?.summary;
+  const hasSummary = raw != null && (typeof raw === "string" ? raw.trim().length > 0 : typeof raw === "object" && Object.keys(raw).length > 0);
+  if (hasSummary) return normalizeSnapshotSummary(raw);
+  if (row?.data_json) {
+    try { return buildSnapshotSummary(JSON.parse(row.data_json)); } catch {}
+  }
+  return buildSnapshotSummary({});
+};
+
+const summaryEntryFields = (s: SnapshotSummary) => ({
+  final_decision: s.final_decision,
+  doc_type: s.doc_type,
+  auditor: s.auditor,
+  paid: s.paid,
+  paid_at: s.paid_at,
+  paid_by: s.paid_by,
+  doc_serial: s.doc_serial,
+  doc_currency: s.doc_currency,
+  currency: s.currency,
+  remainder_of: s.remainder_of,
+  draft_no: s.draft_no,
+  taxIds: s.tax_ids,
+  sellers: s.sellers,
+  invoices: s.invoices,
+  val_10A: s.val_10A,
+  payment_exchange_rate: s.payment_exchange_rate,
+  whtFree: s.wht_free,
+  summary: s,
+});
+
+// Read local snapshot summaries (no full data payload); older desktop builds
+// fall back to list_history when the summary command is not available.
+async function listLocalSnapshotSummaries(search: string): Promise<HistoryEntry[]> {
+  try {
+    return await invoke<HistoryEntry[]>("list_history_summaries", { search });
+  } catch {
+    return await invoke<HistoryEntry[]>("list_history", { search });
+  }
 }
 
 const normalizeId = (s: string) => (s || "").toUpperCase().replace(/\s+/g, "");
@@ -1447,32 +1657,42 @@ const SuppliersTab = memo(function SuppliersTab({
     const defaultDate = `${new Date().getFullYear()}-12-31`;
     setCertEditor({ taxId, name, validUntil: existing || defaultDate });
   };
-    const q = supplierSearch.trim().toLowerCase();
-    const needsCertRenew = (s: SupplierInfo): boolean => {
-      if (!s.whtCert && !whtCerts[s.taxId]) return false;
-      const lvl = certStatus(s.taxId).level;
-      return lvl === "expired" || lvl === "missing";
-    };
-    const certLevelPriority = (s: SupplierInfo): number => {
-      if (!s.name && !s.poolName) return 3; // unnamed suppliers need attention first
-      if (!s.whtCert && !whtCerts[s.taxId]) return 0;
-      const lvl = certStatus(s.taxId).level;
-      return lvl === "expired" || lvl === "missing" ? 2 : lvl === "soon" ? 1 : 0;
-    };
-    const filtered = supplierData
-      .filter((s) => {
-        if (supplierFilter === "wht-free" && !supplierIsWhtFree(s)) return false;
-        if (supplierFilter === "withholding" && (supplierIsWhtFree(s) || !s.whtRate)) return false;
-        if (supplierFilter === "renew" && !needsCertRenew(s)) return false;
-        if (supplierFilter === "free-zone" && !isFreeZoneTaxId(s.taxId)) return false;
-        if (!q) return true;
-        if (s.taxId.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || s.poolName.toLowerCase().includes(q)) return true;
-        // Also match by VAT item type (raw kind or its localized label).
-        return s.vat.some(row => row.allKinds.some(({ kind }) =>
-          kind.toLowerCase().includes(q) || vatKindLabel(kind, t).toLowerCase().includes(q)
-        ));
-      })
-      .sort((a, b) => certLevelPriority(b) - certLevelPriority(a));
+    const supplierView = useMemo(() => {
+      const q = supplierSearch.trim().toLowerCase();
+      const needsCertRenew = (s: SupplierInfo): boolean => {
+        if (!s.whtCert && !whtCerts[s.taxId]) return false;
+        const lvl = certStatus(s.taxId).level;
+        return lvl === "expired" || lvl === "missing";
+      };
+      const certLevelPriority = (s: SupplierInfo): number => {
+        if (!s.name && !s.poolName) return 3; // unnamed suppliers need attention first
+        if (!s.whtCert && !whtCerts[s.taxId]) return 0;
+        const lvl = certStatus(s.taxId).level;
+        return lvl === "expired" || lvl === "missing" ? 2 : lvl === "soon" ? 1 : 0;
+      };
+      const filtered = supplierData
+        .filter((s) => {
+          if (supplierFilter === "wht-free" && !supplierIsWhtFree(s)) return false;
+          if (supplierFilter === "withholding" && (supplierIsWhtFree(s) || (!s.whtRate && !s.whtApplied))) return false;
+          if (supplierFilter === "renew" && !needsCertRenew(s)) return false;
+          if (supplierFilter === "free-zone" && !isFreeZoneTaxId(s.taxId)) return false;
+          if (!q) return true;
+          if (s.taxId.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || s.poolName.toLowerCase().includes(q)) return true;
+          // Also match by VAT item type (raw kind or its localized label).
+          return s.vat.some(row => row.allKinds.some(({ kind }) =>
+            kind.toLowerCase().includes(q) || vatKindLabel(kind, t).toLowerCase().includes(q)
+          ));
+        })
+        .sort((a, b) => certLevelPriority(b) - certLevelPriority(a));
+      const totalDocs = supplierData.reduce((n, s) => n + s.docCount, 0);
+      const whtFreeCount = supplierData.filter((s) => supplierIsWhtFree(s)).length;
+      const withholdingCount = supplierData.filter((s) => !supplierIsWhtFree(s) && (s.whtRate || s.whtApplied)).length;
+      const certsToRenew = supplierData.filter(needsCertRenew).length;
+      const freeZoneCount = supplierData.filter((s) => isFreeZoneTaxId(s.taxId)).length;
+      const unknownCount = supplierData.filter(s => !s.name && !s.poolName).length;
+      return { filtered, totalDocs, whtFreeCount, withholdingCount, certsToRenew, freeZoneCount, unknownCount };
+    }, [supplierData, supplierSearch, supplierFilter, whtCerts, t]);
+    const { filtered, totalDocs, whtFreeCount, withholdingCount, certsToRenew, freeZoneCount, unknownCount } = supplierView;
 
     const deco = (d: string) => d === "approve" ? "var(--green)" : d === "conditional" ? "var(--orange)" : d === "reject" ? "var(--red)" : "";
     const badgeColor = (s: SupplierInfo): { b: string; f: string } => {
@@ -1483,12 +1703,6 @@ const SuppliersTab = memo(function SuppliersTab({
       return { b: `hsl(${hue} 22% 96%)`, f: `hsl(${hue} 45% 42%)` };
     };
 
-    const totalDocs = supplierData.reduce((n, s) => n + s.docCount, 0);
-    const whtFreeCount = supplierData.filter((s) => supplierIsWhtFree(s)).length;
-    const withholdingCount = supplierData.filter((s) => !supplierIsWhtFree(s) && (s.whtRate || s.whtApplied)).length;
-    const certsToRenew = supplierData.filter(needsCertRenew).length;
-    const freeZoneCount = supplierData.filter((s) => isFreeZoneTaxId(s.taxId)).length;
-    const unknownCount = supplierData.filter(s => !s.name && !s.poolName).length;
 
     return (
       <div className="suppliers-tab">
@@ -1901,7 +2115,6 @@ function App() {
   // replaces formRef.current with a new object, so reference equality is a
   // cheap dirty check (no JSON.stringify on every render).
   const savedFormRef = useRef<FormData | null>(null);
-  const historyMetaCacheRef = useRef<Map<string, { json: string; info: { label: string; value: string }[]; currency: string }>>(new Map());
   const [docStatus, setDocStatus] = useState<"draft" | "saved">("draft");
   const [pendingAction, setPendingAction] = useState<{ run: () => void } | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: number; remote: boolean; label: string; approve: boolean; request: boolean } | null>(null);
@@ -4618,18 +4831,18 @@ function App() {
     const used = new Set<number>();
     if (formRef.current?.draft_no != null) used.add(formRef.current.draft_no);
     try {
-      const local = await invoke<HistoryEntry[]>("list_history", { search: "" });
+      const local = await listLocalSnapshotSummaries("");
       for (const h of local) {
         if (excludeId != null && h.id === excludeId) continue;
-        try { const n = snapshotDraftNo(JSON.parse(h.data_json || "")); if (n) used.add(n); } catch {}
+        const n = resolveSnapshotSummary(h).draft_no; if (n) used.add(n);
         const m = /^Draft (\d+)$/i.exec(h.label || ""); if (m) used.add(parseInt(m[1], 10));
       }
     } catch {}
     if (authUser) {
       try {
-        const remote = await listSnapshotsRemote("");
+        const remote = await listSnapshotSummariesRemote("");
         for (const r of remote) {
-          try { const n = snapshotDraftNo(JSON.parse(r.data_json)); if (n) used.add(n); } catch {}
+          const n = resolveSnapshotSummary(r).draft_no; if (n) used.add(n);
           const m = /^Draft (\d+)$/i.exec(r.label || ""); if (m) used.add(parseInt(m[1], 10));
         }
       } catch {}
@@ -4748,9 +4961,9 @@ function App() {
     if (fresh || !authUser) return;
     void (async () => {
       try {
-        const localList = await invoke<HistoryEntry[]>("list_history", { search: "" });
+        const localList = await listLocalSnapshotSummaries("");
         if (localList.length === 0) return;
-        const remoteRows = await listSnapshotsRemote("");
+        const remoteRows = await listSnapshotSummariesRemote("");
         const remoteLabels = new Set(remoteRows.map(r => r.label));
         let synced = 0;
         for (const entry of localList) {
@@ -4787,51 +5000,22 @@ function App() {
     if (!force && isViewFresh("history", cacheKey)) return;
     setHistoryLoading(true);
     const mapLocal = (h: HistoryEntry): any => {
-      let final_decision = "";
-      let doc_type = "bank";
-      let auditor = "";
-      let paid = false, paid_at = "", paid_by = "";
-      try {
-        const parsed = JSON.parse(h.data_json || "{}");
-        final_decision = parsed.final_decision || "";
-        doc_type = parsed.doc_type || "bank";
-        auditor = parsed.auditor || "";
-        paid = parsed.paid === true;
-        paid_at = parsed.paid_at || "";
-        paid_by = parsed.paid_by || "";
-      } catch {}
-      return { ...h, final_decision, doc_type, auditor, paid, paid_at, paid_by, remote: false, ts: snapshotTs(h.created_at) };
+      const summary = resolveSnapshotSummary(h);
+      return { ...h, ...summaryEntryFields(summary), remote: false, ts: snapshotTs(h.created_at) };
     };
     const mapRemote = (r: any): any => {
-      let final_decision = "";
-      let doc_type = "bank";
-      let auditor = "";
-      let paid = false, paid_at = "", paid_by = "";
-      try {
-        const parsed = JSON.parse(r.data_json);
-        final_decision = parsed.final_decision || "";
-        doc_type = parsed.doc_type || "bank";
-        auditor = parsed.auditor || "";
-        paid = parsed.paid === true;
-        paid_at = parsed.paid_at || "";
-        paid_by = parsed.paid_by || "";
-      } catch {}
+      const summary = resolveSnapshotSummary(r);
       return {
         id: r.id,
         label: r.label,
         notes: r.notes,
-        data_json: r.data_json,
+        ...(r.data_json !== undefined ? { data_json: r.data_json } : {}),
         created_at: new Date(r.created_at).toLocaleString(),
         ts: new Date(r.created_at).getTime(),
         owner: r.user_id,
         delete_requested_at: r.delete_requested_at,
         delete_requested_by: r.delete_requested_by,
-        final_decision,
-        doc_type,
-        auditor,
-        paid,
-        paid_at,
-        paid_by,
+        ...summaryEntryFields(summary),
         remote: true,
       };
     };
@@ -4854,16 +5038,16 @@ function App() {
     };
     if (authUser) {
       try {
-        const remoteRows = await listSnapshotsRemote(search);
+        const remoteRows = await listSnapshotSummariesRemote(search);
         // Local-only snapshots (saved offline or not yet synced) must stay
         // searchable too, so the cloud list is merged with the local one.
         let localRows: HistoryEntry[] = [];
-        try { localRows = await invoke<HistoryEntry[]>("list_history", { search }); } catch {}
+        try { localRows = await listLocalSnapshotSummaries(search); } catch {}
         setHistoryList(mergeRows(remoteRows, localRows));
       } catch (e) {
-        console.error("listSnapshotsRemote failed", e);
+        console.error("listSnapshotSummariesRemote failed", e);
         try {
-          const list = await invoke<HistoryEntry[]>("list_history", { search });
+          const list = await listLocalSnapshotSummaries(search);
           setHistoryList(list.map(mapLocal));
         } catch (e2) {
           console.error("list_history fallback failed", e2);
@@ -4872,7 +5056,7 @@ function App() {
       }
     } else {
       try {
-        const list = await invoke<HistoryEntry[]>("list_history", { search });
+        const list = await listLocalSnapshotSummaries(search);
         setHistoryList(list.map(mapLocal));
       } catch (e) {
         console.error("list_history failed", e);
@@ -5565,7 +5749,7 @@ function App() {
         const remote = await listSnapshotsRemote("");
         for (const r of remote) {
           try {
-            const parsed = JSON.parse(r.data_json);
+            const parsed = JSON.parse(r.data_json || "{}");
             const serial = ((parsed.doc_serial) || r.label || "draft").trim();
             const keys = restoreKeysForDocument(parsed);
             if (keys.size > 0) docs.push({ serial, keys });
@@ -6599,9 +6783,9 @@ function App() {
     try {
       let local: any[] = [];
       let remote: any[] = [];
-      try { local = await invoke<any[]>("list_history", { search: "" }); } catch {}
+      try { local = await listLocalSnapshotSummaries(""); } catch {}
       if (authUser) {
-        try { remote = await listSnapshotsRemote(""); } catch {}
+        try { remote = await listSnapshotSummariesRemote(""); } catch {}
       }
       const seen = new Set<string>();
       const merged: any[] = [];
@@ -6610,47 +6794,21 @@ function App() {
         const label = r.label || "";
         if (!label || seen.has(label)) continue;
         seen.add(label);
-        let p: any = {};
-        try { p = JSON.parse(r.data_json || "{}"); } catch {}
-        const invoices: { no: string; amount: string; seller: string; uuid: string; currency?: string; exchange_rate?: number }[] = [];
-        const sellers = new Set<string>();
-        const taxIds = new Set<string>();
-        if (p.doc_type === "import") {
-          (p.import_entries || []).forEach((e: any) => {
-            if (e.attached_invoice) invoices.push({
-              no: String(e.attached_invoice),
-              amount: String(e.amount ?? ""),
-              seller: String(e.seller_tax_id || "").trim(),
-              uuid: String(e.attached_uuid || "").trim(),
-              currency: String(e.currency || "").trim(),
-              exchange_rate: Number(e.exchange_rate) || 0,
-            });
-            if (e.company_name) sellers.add(String(e.company_name).trim());
-            const sid = extractTaxIdFromName(e.service_name || "") || e.seller_tax_id;
-            if (sid) taxIds.add(String(sid).trim());
-          });
-        } else {
-          (p.seller_tax_ids || []).forEach((x: string) => x && x.trim() && taxIds.add(x.trim()));
-          if (p.seller_tax_id) taxIds.add(String(p.seller_tax_id).trim());
-          (p.invoices || []).forEach((inv: any) => {
-            if (inv.invoice_no) invoices.push({
-              no: String(inv.invoice_no),
-              amount: String(inv.amount ?? ""),
-              seller: String(inv.seller_tax_id || "").trim(),
-              uuid: String(inv.attached_uuid || "").trim(),
-              currency: String(inv.currency || "").trim(),
-              exchange_rate: Number(inv.exchange_rate) || 0,
-            });
-            if (inv.company_name) sellers.add(String(inv.company_name).trim());
-            if (inv.seller_tax_id) taxIds.add(String(inv.seller_tax_id).trim());
-          });
-        }
-        const bankWhtApplied = p.doc_type !== "import" && docAppliedWht(p);
-        const importWhtApplied = p.doc_type === "import" && (p.import_entries || []).some(importEntryAppliedWht);
-        const whtFree = p.doc_type === "import"
-          ? ((p.import_entries || []).some((e: any) => e.free_wht) || p.checklist?.check_wht_cert?.s === "pass") && !importWhtApplied
-          : (p.checklist?.check_wht_cert?.s === "pass" || !!p.check_wht_cert) && !bankWhtApplied;
-        merged.push({ id: r.id, remote: isRemote, label, doc_type: p.doc_type || "bank", invoices, sellers: Array.from(sellers), taxIds: Array.from(taxIds), remainder_of: p.remainder_of || "", final_decision: p.final_decision || "", paid: p.paid === true, created_at: r.created_at || "", whtFree });
+        const s = resolveSnapshotSummary(r);
+        merged.push({
+          id: r.id,
+          remote: isRemote,
+          label,
+          doc_type: s.doc_type,
+          invoices: s.invoices,
+          sellers: s.sellers,
+          taxIds: s.tax_ids,
+          remainder_of: s.remainder_of,
+          final_decision: s.final_decision,
+          paid: s.paid,
+          created_at: r.created_at || "",
+          whtFree: s.wht_free,
+        });
       }
       setSavedDocsIndex(merged);
     } catch {}
@@ -7315,7 +7473,23 @@ function App() {
     return d.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
   };
 
+  // Summary list rows intentionally omit data_json; fetch the full document
+  // only when a metadata-only action (like Paid/Unpaid) actually needs it.
+  const loadEntryDocument = async (entry: HistoryEntry): Promise<any> => {
+    if (entry.data_json && entry.data_json.trim()) {
+      try { return JSON.parse(entry.data_json); } catch {}
+    }
+    const raw = entry.remote && authUser
+      ? await loadSnapshotRemote(entry.id)
+      : await invoke<string>("load_history", { id: entry.id });
+    return JSON.parse(raw || "{}");
+  };
+
   const requestPaidChange = async (next: boolean, target: { kind: "current" } | { kind: "history"; entry: HistoryEntry }) => {
+    if (target.kind === "history" && target.entry.doc_type === "import") {
+      showAlert(t("进口文件没有付款状态。", "Import documents do not have a paid status."));
+      return;
+    }
     let doc: any = {};
     let label = "";
     try {
@@ -7323,10 +7497,12 @@ function App() {
         doc = formRef.current;
         label = (doc.doc_serial || "").trim() || currentClaimLabel();
       } else {
-        doc = JSON.parse(target.entry.data_json || "{}");
+        doc = await loadEntryDocument(target.entry);
         label = String(doc.doc_serial || target.entry.label || "").trim();
       }
-    } catch {}
+    } catch {
+      if (target.kind === "history") label = String(target.entry.label || "").trim();
+    }
     if (doc.doc_type === "import") {
       showAlert(t("进口文件没有付款状态。", "Import documents do not have a paid status."));
       return;
@@ -7344,10 +7520,7 @@ function App() {
   const applyPaidStatus = async (next: boolean, target: { kind: "current" } | { kind: "history"; entry: HistoryEntry }, release: boolean) => {
     const targetIsImport = target.kind === "current"
       ? formRef.current.doc_type === "import"
-      : (() => {
-          try { return JSON.parse(target.entry.data_json || "{}").doc_type === "import"; }
-          catch { return false; }
-        })();
+      : target.entry.doc_type === "import";
     if (targetIsImport) return;
     const at = next ? new Date().toISOString() : "";
     const by = next ? (authUser || "local") : "";
@@ -7411,7 +7584,13 @@ function App() {
           ));
           return;
         }
-        const parsed: any = JSON.parse(h.data_json || "{}");
+        let parsed: any;
+        try {
+          parsed = await loadEntryDocument(h);
+        } catch (e: any) {
+          showAlert(`${t("保存付款状态失败", "Could not save payment status")}: ${e?.message || e}`);
+          return;
+        }
         const label = String(parsed.doc_serial || h.label || "").trim();
         changedLabel = h.label;
         const patched: any = { ...parsed, paid: next, paid_at: at, paid_by: by };
@@ -7427,8 +7606,16 @@ function App() {
           showAlert(`${t("保存付款状态失败", "Could not save payment status")}: ${e.message || e}`);
           return;
         }
+        const updatedSummary = buildSnapshotSummary(finalDoc);
         setHistoryList((prev) => prev.map((x) => x.id === h.id && x.remote === h.remote
-          ? { ...x, data_json: dataJson, paid: next, paid_at: at, paid_by: by }
+          ? {
+              ...x,
+              ...(x.data_json ? { data_json: dataJson } : {}),
+              paid: next, paid_at: at, paid_by: by,
+              summary: updatedSummary,
+              draft_no: updatedSummary.draft_no,
+              doc_serial: updatedSummary.doc_serial,
+            }
           : x));
         // If the same document is open in the editor, mirror the change there.
         const openLabel = (formRef.current.doc_serial || "").trim() || overwriteTarget?.label || "";
@@ -7496,10 +7683,6 @@ function App() {
         return;
       }
       const wantDraftNo = /^Draft (\d+)$/i.exec(serial);
-      const draftMatch = (dataJson: string) => {
-        if (!wantDraftNo) return false;
-        try { return snapshotDraftNo(JSON.parse(dataJson)) === parseInt(wantDraftNo[1], 10); } catch { return false; }
-      };
       let match: any = null;
       let matchRemote = false;
       // When signed in, the cloud list is the authoritative set shown in the
@@ -7507,22 +7690,22 @@ function App() {
       // label cannot shadow the current document.
       if (authUser) {
         try {
-          const remote = await listSnapshotsRemote(serial);
+          const remote = await listSnapshotSummariesRemote(serial);
           match = remote.find((r: any) => r.label === serial);
           if (!match && wantDraftNo) {
             for (const r of remote) {
-              if (r.data_json && draftMatch(r.data_json)) { match = r; break; }
+              if (resolveSnapshotSummary(r).draft_no === parseInt(wantDraftNo[1], 10)) { match = r; break; }
             }
           }
           matchRemote = !!match;
         } catch {}
       }
       if (!match) {
-        const entries = await invoke<any[]>("list_history", { search: serial });
+        const entries = await listLocalSnapshotSummaries(serial);
         match = entries.find((e: any) => e.label === serial);
         if (!match && wantDraftNo) {
           for (const e of entries) {
-            if (e.data_json && draftMatch(e.data_json)) { match = e; break; }
+            if (resolveSnapshotSummary(e).draft_no === parseInt(wantDraftNo[1], 10)) { match = e; break; }
           }
         }
         matchRemote = false;
@@ -8035,6 +8218,51 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [quickSearchOpen, openQuickSearch]);
 
+  // Precompute the History filter counts and the filtered/sorted list once per
+  // dependency change instead of re-running every filter chain on each render.
+  const historyCounts = useMemo(() => {
+    let bank = 0, importCount = 0, paid = 0, unpaid = 0;
+    for (const h of historyList) {
+      if (h.doc_type === "import") importCount += 1;
+      else {
+        bank += 1;
+        if (h.paid) paid += 1;
+        else unpaid += 1;
+      }
+    }
+    return { all: historyList.length, bank, import: importCount, paid, unpaid };
+  }, [historyList]);
+
+  const filteredHistory = useMemo(() => {
+    const typeFiltered = historyFilter === "all"
+      ? historyList
+      : historyList.filter(h => historyFilter === "import" ? h.doc_type === "import" : h.doc_type !== "import");
+    const statusFiltered = typeFiltered.filter(h =>
+      historyStatusFilter === "all"
+        ? true
+        : historyStatusFilter === "pending"
+          ? h.delete_requested_at != null
+          : (h.final_decision || "") === historyStatusFilter
+    );
+    const paidFiltered = statusFiltered.filter(h => {
+      if (h.doc_type === "import") {
+        return historyFilter === "import" || historyPaidFilter === "all";
+      }
+      return historyPaidFilter === "all" ? true : historyPaidFilter === "paid" ? h.paid === true : h.paid !== true;
+    });
+    return [...paidFiltered].sort((a, b) => {
+      if (historySort === "label") return String(a.label || "").localeCompare(String(b.label || ""));
+      const at = a.ts ?? snapshotTs(a.created_at);
+      const bt = b.ts ?? snapshotTs(b.created_at);
+      if (historySort === "oldest") return at - bt;
+      return bt - at;
+    });
+  }, [historyList, historyFilter, historyStatusFilter, historyPaidFilter, historySort]);
+
+  useEffect(() => {
+    setHistoryVisible(80);
+  }, [historySearch, historyFilter, historyStatusFilter, historyPaidFilter, historySort, historyTab]);
+
   const bankRowKey = (r: any) => `${r.sheet}|${r.row}`;
 
   const scanBankPayments = async () => {
@@ -8046,16 +8274,15 @@ function App() {
       });
       if (!picked || Array.isArray(picked)) return;
       const docs = historyList.map((h: HistoryEntry) => {
-        let parsed: any = {};
-        try { parsed = JSON.parse(h.data_json || "{}"); } catch {}
+        const s = resolveSnapshotSummary(h);
         return {
           id: String(h.id),
           label: String(h.label || ""),
-          serial: String(parsed.doc_serial || h.label || ""),
-          amount: toAbsAmount(parsed.val_10A),
-          doc_type: String(parsed.doc_type || "bank"),
-          doc_currency: String(parsed.doc_currency || "EGP"),
-          fx_rate: toAbsAmount(parsed.payment_exchange_rate),
+          serial: String(s.doc_serial || h.label || ""),
+          amount: toAbsAmount(s.val_10A),
+          doc_type: String(s.doc_type || "bank"),
+          doc_currency: String(s.doc_currency || "EGP"),
+          fx_rate: toAbsAmount(s.payment_exchange_rate),
           remote: !!h.remote,
         };
       });
@@ -8092,7 +8319,7 @@ function App() {
         if (!entry) { failed += 1; continue; }
         try {
           let parsed: any = {};
-          try { parsed = JSON.parse(entry.data_json || "{}"); } catch {}
+          try { parsed = await loadEntryDocument(entry); } catch { parsed = {}; }
           const rawDate = String(row.value_date || "").trim();
           const iso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
             ? `${rawDate}T00:00:00`
@@ -8110,8 +8337,18 @@ function App() {
           } else {
             await invoke("update_history_data", { id: entry.id, dataJson });
           }
+          const updatedSummary = buildSnapshotSummary(patched);
           setHistoryList((prev) => prev.map((h: HistoryEntry) =>
-            h === entry ? { ...h, data_json: dataJson, paid: true, paid_at: iso, paid_by: "Bank Statement" } : h
+            h === entry
+              ? {
+                  ...h,
+                  ...(h.data_json ? { data_json: dataJson } : {}),
+                  paid: true, paid_at: iso, paid_by: "Bank Statement",
+                  summary: updatedSummary,
+                  draft_no: updatedSummary.draft_no,
+                  doc_serial: updatedSummary.doc_serial,
+                }
+              : h
           ));
           applied += 1;
         } catch { failed += 1; }
@@ -8615,9 +8852,9 @@ function App() {
           </div>
           {historyTab === "history" && (<>
           <div className="history-filters history-type-filters">
-            <button className={historyFilter === "all" ? "active" : ""} onClick={() => setHistoryFilter("all")}>{t("全部", "All")} <b>{historyList.length}</b></button>
-            <button className={historyFilter === "bank" ? "active" : ""} onClick={() => setHistoryFilter("bank")}>{t("银行", "Bank")} <b>{historyList.filter(h => h.doc_type !== "import").length}</b></button>
-            <button className={historyFilter === "import" ? "active" : ""} onClick={() => setHistoryFilter("import")}>{t("进口", "Import")} <b>{historyList.filter(h => h.doc_type === "import").length}</b></button>
+            <button className={historyFilter === "all" ? "active" : ""} onClick={() => setHistoryFilter("all")}>{t("全部", "All")} <b>{historyCounts.all}</b></button>
+            <button className={historyFilter === "bank" ? "active" : ""} onClick={() => setHistoryFilter("bank")}>{t("银行", "Bank")} <b>{historyCounts.bank}</b></button>
+            <button className={historyFilter === "import" ? "active" : ""} onClick={() => setHistoryFilter("import")}>{t("进口", "Import")} <b>{historyCounts.import}</b></button>
           </div>
           <div className="history-filters history-status history-status-filters">
             <button className={historyStatusFilter === "all" ? "active" : ""} onClick={() => setHistoryStatusFilter("all")}>{t("任意状态", "Any status")}</button>
@@ -8629,8 +8866,8 @@ function App() {
           <div className="history-filters history-status history-pay-filters">
             {historyFilter !== "import" && (
               <>
-                <button className={`st-paid ${historyPaidFilter === "paid" ? "active" : ""}`} onClick={() => setHistoryPaidFilter(historyPaidFilter === "paid" ? "all" : "paid")}>{t("已付款", "Paid")} <b>{historyList.filter(h => h.doc_type !== "import" && h.paid).length}</b></button>
-                <button className={`st-unpaid ${historyPaidFilter === "unpaid" ? "active" : ""}`} onClick={() => setHistoryPaidFilter(historyPaidFilter === "unpaid" ? "all" : "unpaid")}>{t("未付款", "Unpaid")} <b>{historyList.filter(h => h.doc_type !== "import" && !h.paid).length}</b></button>
+                <button className={`st-paid ${historyPaidFilter === "paid" ? "active" : ""}`} onClick={() => setHistoryPaidFilter(historyPaidFilter === "paid" ? "all" : "paid")}>{t("已付款", "Paid")} <b>{historyCounts.paid}</b></button>
+                <button className={`st-unpaid ${historyPaidFilter === "unpaid" ? "active" : ""}`} onClick={() => setHistoryPaidFilter(historyPaidFilter === "unpaid" ? "all" : "unpaid")}>{t("未付款", "Unpaid")} <b>{historyCounts.unpaid}</b></button>
               </>
             )}
             <GlassSelect
@@ -8677,21 +8914,7 @@ function App() {
                 );
               });
             })() : (() => {
-              const typeFiltered = historyFilter === "all" ? historyList : historyList.filter(h => historyFilter === "import" ? h.doc_type === "import" : h.doc_type !== "import");
-              const statusFiltered = typeFiltered.filter(h => historyStatusFilter === "all" ? true : historyStatusFilter === "pending" ? h.delete_requested_at != null : (h.final_decision || "") === historyStatusFilter);
-              const paidFiltered = statusFiltered.filter(h => {
-                if (h.doc_type === "import") {
-                  return historyFilter === "import" || historyPaidFilter === "all";
-                }
-                return historyPaidFilter === "all" ? true : historyPaidFilter === "paid" ? h.paid === true : h.paid !== true;
-              });
-              const sorted = [...paidFiltered].sort((a, b) => {
-                if (historySort === "label") return String(a.label || "").localeCompare(String(b.label || ""));
-                const at = a.ts ?? snapshotTs(a.created_at);
-                const bt = b.ts ?? snapshotTs(b.created_at);
-                if (historySort === "oldest") return at - bt;
-                return bt - at;
-              });
+              const sorted = filteredHistory;
               if (sorted.length === 0) return <div className="history-empty">{t("未找到快照", "No snapshots found")}</div>;
               const shown = sorted.slice(0, historyVisible);
               return (
@@ -8700,57 +8923,18 @@ function App() {
                 const isOwn = !h.owner || h.owner === authUserId;
                 const pendingDelete = h.delete_requested_at != null;
                 const auditorName = h.auditor ? h.auditor.split("@")[0] : "";
-                const metaKey = `${lang}:${h.remote ? "r" : "l"}:${h.id}`;
-                let meta = historyMetaCacheRef.current.get(metaKey);
-                if (!meta || meta.json !== h.data_json) {
-                  const snapInfo = (() => {
-                    try {
-                      const p = JSON.parse(h.data_json || "{}");
-                      const isImport = p.doc_type === "import";
-                      const taxSet = new Set<string>();
-                      const coSet = new Set<string>();
-                      const invSet = new Set<string>();
-                      if (isImport) {
-                        (p.import_entries || []).forEach((e: any) => {
-                          if (e.attached_invoice) invSet.add(e.attached_invoice);
-                          const tax = extractTaxIdFromName(e.service_name) || e.seller_tax_id;
-                          if (tax) taxSet.add(tax);
-                        });
-                      } else {
-                        (p.seller_tax_ids || []).forEach((x: string) => x && taxSet.add(x));
-                        if (p.seller_tax_id) taxSet.add(p.seller_tax_id);
-                        (p.invoices || []).forEach((inv: any) => {
-                          if (inv.invoice_no) invSet.add(inv.invoice_no);
-                          if (inv.company_name) coSet.add(inv.company_name);
-                          if (inv.seller_tax_id) taxSet.add(inv.seller_tax_id);
-                        });
-                      }
-                      const rows: { label: string; value: string }[] = [];
-                      if (p.remainder_of) rows.push({ label: t("剩余部分", "Remainder of"), value: p.remainder_of });
-                      const keptTax = dedupeTaxIds(taxSet);
-                      if (keptTax.length > 0) rows.push({ label: t("卖方税号", "Seller TAX ID"), value: keptTax.join(", ") });
-                      if (coSet.size > 0) rows.push({ label: t("公司名称", "Company"), value: Array.from(coSet).join(", ") });
-                      if (invSet.size > 0) rows.push({ label: t("发票", "Invoices"), value: Array.from(invSet).join(", ") });
-                      return rows;
-                    } catch { return [] as { label: string; value: string }[]; }
-                  })();
-                  const snapCurrency = (() => {
-                    try {
-                      const p = JSON.parse(h.data_json || "{}");
-                      if (p.doc_currency) return String(p.doc_currency).toUpperCase();
-                      // Snapshots saved before the currency field existed: infer from
-                      // the attached invoices so an old USD document is not shown as EGP.
-                      const curs = (p.invoices || [])
-                        .map((inv: any) => String(inv.currency || "").toUpperCase())
-                        .filter(Boolean);
-                      return curs.find((c: string) => c !== "EGP") || "EGP";
-                    } catch { return "EGP"; }
-                  })();
-                  meta = { json: h.data_json || "", info: snapInfo, currency: snapCurrency };
-                  historyMetaCacheRef.current.set(metaKey, meta);
-                }
-                const snapInfo = meta!.info;
-                const snapCurrency = meta!.currency;
+                const summary = resolveSnapshotSummary(h);
+                const snapInfo = (() => {
+                  const rows: { label: string; value: string }[] = [];
+                  if (summary.remainder_of) rows.push({ label: t("剩余部分", "Remainder of"), value: summary.remainder_of });
+                  const keptTax = dedupeTaxIds(new Set(summary.tax_ids));
+                  if (keptTax.length > 0) rows.push({ label: t("卖方税号", "Seller TAX ID"), value: keptTax.join(", ") });
+                  if (h.doc_type !== "import" && summary.sellers.length > 0) rows.push({ label: t("公司名称", "Company"), value: summary.sellers.join(", ") });
+                  const invNos = Array.from(new Set(summary.invoices.map(inv => inv.no).filter(Boolean)));
+                  if (invNos.length > 0) rows.push({ label: t("发票", "Invoices"), value: invNos.join(", ") });
+                  return rows;
+                })();
+                const snapCurrency = summary.currency || "EGP";
                 const remInfo = snapInfo.find(r => r.label === t("剩余部分", "Remainder of"));
                 const paidInfo = h.doc_type === "import"
                   ? ""

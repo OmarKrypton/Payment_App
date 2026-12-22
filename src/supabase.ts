@@ -9,7 +9,10 @@ export interface SnapshotRow {
   id: number;
   label: string;
   notes: string;
-  data_json: string;
+  /** Present on full/legacy rows; summary list queries omit it. */
+  data_json?: string;
+  /** Derived metadata added by supabase/snapshot_summaries.sql. */
+  summary?: any;
   created_at: string;
   user_id: string;
   delete_requested_at: string | null;
@@ -110,6 +113,53 @@ export async function listSnapshotsRemote(search?: string, includeTrash = false)
     });
   };
   return fetchAllPooled(build);
+}
+
+// Summary columns are an additive migration; until `snapshot_summaries.sql` has
+// been applied, fall back to the legacy full-payload query once and remember it.
+let snapshotSummaryUnsupported = false;
+
+function isMissingSummaryError(e: any): boolean {
+  const code = String(e?.code || "");
+  if (code === "42703" || code === "PGRST204" || code === "PGRST205") return true;
+  const msg = String(e?.message || e || "");
+  return /summary/i.test(msg) && /(column|schema cache|does not exist)/i.test(msg);
+}
+
+/**
+ * Snapshot rows carrying only lightweight summary metadata (no data_json).
+ * Falls back to `listSnapshotsRemote` when the summary migration is missing.
+ */
+export async function listSnapshotSummariesRemote(search?: string, includeTrash = false): Promise<SnapshotRow[]> {
+  if (snapshotSummaryUnsupported) return listSnapshotsRemote(search, includeTrash);
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const build = (from: number, to: number) => {
+    let query = supabase
+      .from("snapshots")
+      .select("id, label, notes, created_at, user_id, delete_requested_at, delete_requested_by, summary")
+      .order("created_at", { ascending: false })
+      .range(from, to);
+    if (!includeTrash) {
+      query = query.or(`delete_requested_at.is.null,delete_requested_at.neq.${SNAPSHOT_TRASH_AT}`);
+    }
+    if (search) {
+      query = query.ilike("label", `%${search}%`);
+    }
+    return query.then(({ data, error }) => {
+      if (error) throw error;
+      return data;
+    });
+  };
+  try {
+    return await fetchAllPooled(build);
+  } catch (e) {
+    if (isMissingSummaryError(e)) {
+      snapshotSummaryUnsupported = true;
+      return listSnapshotsRemote(search, includeTrash);
+    }
+    throw e;
+  }
 }
 
 export async function loadSnapshotRemote(id: number): Promise<string> {

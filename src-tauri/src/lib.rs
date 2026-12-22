@@ -89,6 +89,13 @@ fn list_history(state: tauri::State<'_, DbState>, search: String) -> Result<Vec<
     history::list_snapshots(conn, &search)
 }
 
+#[tauri::command(async)]
+fn list_history_summaries(state: tauri::State<'_, DbState>, search: String) -> Result<Vec<HistoryEntry>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::list_snapshot_summaries(conn, &search)
+}
+
 #[tauri::command]
 fn save_history(
     state: tauri::State<'_, DbState>,
@@ -734,6 +741,7 @@ pub fn run() {
             save_config,
             compute_retention,
             list_history,
+            list_history_summaries,
             save_history,
             update_history,
             update_history_data,

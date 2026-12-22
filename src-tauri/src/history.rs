@@ -1,7 +1,244 @@
 use crate::models::HistoryEntry;
 use crate::eta_xml::EtaInvoice;
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn jstr(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn field_str(obj: &Value, key: &str) -> String {
+    jstr(obj.get(key))
+}
+
+fn field_trimmed(obj: &Value, key: &str) -> String {
+    field_str(obj, key).trim().to_string()
+}
+
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn js_parse_float(raw: &str) -> Option<f64> {
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NUM_RE.get_or_init(|| {
+        Regex::new(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?").unwrap()
+    });
+    let trimmed = raw.trim_start();
+    let found = re.find(trimmed)?.as_str();
+    found.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn positive_rate(raw: &str) -> f64 {
+    let cleaned = raw.replace('%', "");
+    js_parse_float(&cleaned).unwrap_or(0.0)
+}
+
+fn extract_tax_id_from_name(text: &str) -> Option<String> {
+    static TAX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TAX_RE.get_or_init(|| {
+        Regex::new(r"(?i)tax\s*id\s*[:：]?\s*([0-9]{9})(?:[^0-9A-Za-z]|$)").unwrap()
+    });
+    re.captures(text).map(|c| c[1].to_string())
+}
+
+fn doc_applied_wht(p: &Value) -> bool {
+    if positive_rate(&field_str(p, "wht_rate")) > 0.0 {
+        return true;
+    }
+    if truthy(p.get("wht_manual")) {
+        if let Some(rows) = p.get("wht_rows").and_then(|v| v.as_array()) {
+            if rows.iter().any(|r| positive_rate(&field_str(r, "rate")) > 0.0) {
+                return true;
+            }
+        }
+    }
+    if truthy(p.get("wht_manual_amount")) {
+        let amount = field_str(p, "val_6B").replace(',', "");
+        if js_parse_float(&amount).unwrap_or(0.0) != 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn import_entry_applied_wht(e: &Value) -> bool {
+    !truthy(e.get("free_wht")) && positive_rate(&field_str(e, "wht_rate")) > 0.0
+}
+
+fn numeric_value(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => js_parse_float(s).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Derived, lightweight metadata for snapshot list views and quick search.
+/// Keep this in sync with `buildSnapshotSummary` in `src/App.tsx` and
+/// `build_snapshot_summary` in `supabase/snapshot_summaries.sql`.
+pub fn snapshot_summary(data_json: &str) -> Value {
+    let p: Value = serde_json::from_str(data_json).unwrap_or_else(|_| json!({}));
+    let raw_doc_type = field_str(&p, "doc_type");
+    let doc_type = if raw_doc_type.is_empty() { "bank".to_string() } else { raw_doc_type };
+    let is_import = doc_type == "import";
+
+    let mut tax_ids: Vec<String> = Vec::new();
+    let mut sellers: Vec<String> = Vec::new();
+    let mut invoices: Vec<Value> = Vec::new();
+    let add_unique = |list: &mut Vec<String>, value: String| {
+        if !value.is_empty() && !list.contains(&value) {
+            list.push(value);
+        }
+    };
+
+    if is_import {
+        if let Some(entries) = p.get("import_entries").and_then(|v| v.as_array()) {
+            for e in entries {
+                if truthy(e.get("attached_invoice")) {
+                    invoices.push(json!({
+                        "no": field_str(e, "attached_invoice"),
+                        "amount": field_str(e, "amount"),
+                        "seller": field_trimmed(e, "seller_tax_id"),
+                        "uuid": field_trimmed(e, "attached_uuid"),
+                        "currency": field_trimmed(e, "currency"),
+                        "exchange_rate": numeric_value(e.get("exchange_rate")),
+                    }));
+                }
+                if truthy(e.get("company_name")) {
+                    add_unique(&mut sellers, field_trimmed(e, "company_name"));
+                }
+                if let Some(sid) = extract_tax_id_from_name(&field_str(e, "service_name")) {
+                    add_unique(&mut tax_ids, sid);
+                } else if truthy(e.get("seller_tax_id")) {
+                    add_unique(&mut tax_ids, field_trimmed(e, "seller_tax_id"));
+                }
+            }
+        }
+    } else {
+        if let Some(ids) = p.get("seller_tax_ids").and_then(|v| v.as_array()) {
+            for id in ids {
+                if truthy(Some(id)) {
+                    add_unique(&mut tax_ids, jstr(Some(id)).trim().to_string());
+                }
+            }
+        }
+        if truthy(p.get("seller_tax_id")) {
+            add_unique(&mut tax_ids, field_trimmed(&p, "seller_tax_id"));
+        }
+        if let Some(invs) = p.get("invoices").and_then(|v| v.as_array()) {
+            for inv in invs {
+                if truthy(inv.get("invoice_no")) {
+                    invoices.push(json!({
+                        "no": field_str(inv, "invoice_no"),
+                        "amount": field_str(inv, "amount"),
+                        "seller": field_trimmed(inv, "seller_tax_id"),
+                        "uuid": field_trimmed(inv, "attached_uuid"),
+                        "currency": field_trimmed(inv, "currency"),
+                        "exchange_rate": numeric_value(inv.get("exchange_rate")),
+                    }));
+                }
+                if truthy(inv.get("company_name")) {
+                    add_unique(&mut sellers, field_trimmed(inv, "company_name"));
+                }
+                if truthy(inv.get("seller_tax_id")) {
+                    add_unique(&mut tax_ids, field_trimmed(inv, "seller_tax_id"));
+                }
+            }
+        }
+    }
+
+    let cert_pass = p
+        .get("checklist")
+        .and_then(|c| c.get("check_wht_cert"))
+        .and_then(|c| c.get("s"))
+        .and_then(|s| s.as_str())
+        == Some("pass");
+    let wht_free = if is_import {
+        let entries = p.get("import_entries").and_then(|v| v.as_array());
+        let has_free = entries
+            .map(|list| list.iter().any(|e| truthy(e.get("free_wht"))))
+            .unwrap_or(false);
+        let applied = entries
+            .map(|list| list.iter().any(import_entry_applied_wht))
+            .unwrap_or(false);
+        (has_free || cert_pass) && !applied
+    } else {
+        let has_cert = cert_pass || truthy(p.get("check_wht_cert"));
+        has_cert && !doc_applied_wht(&p)
+    };
+
+    let raw_currency = field_str(&p, "doc_currency");
+    let currency = if !raw_currency.is_empty() {
+        raw_currency.to_uppercase()
+    } else {
+        let candidates = p
+            .get("invoices")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .map(|inv| field_str(inv, "currency").to_uppercase())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        candidates
+            .iter()
+            .find(|c| c.as_str() != "EGP")
+            .cloned()
+            .unwrap_or_else(|| "EGP".to_string())
+    };
+
+    let draft_no = match p.get("draft_no") {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 1.0)
+            .map(|x| {
+                if x.fract() == 0.0 {
+                    json!(x as i64)
+                } else {
+                    json!(x)
+                }
+            })
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+
+    json!({
+        "v": 1,
+        "doc_type": doc_type,
+        "final_decision": field_str(&p, "final_decision"),
+        "auditor": field_str(&p, "auditor"),
+        "paid": matches!(p.get("paid"), Some(Value::Bool(true))),
+        "paid_at": field_str(&p, "paid_at"),
+        "paid_by": field_str(&p, "paid_by"),
+        "draft_no": draft_no,
+        "doc_serial": field_str(&p, "doc_serial"),
+        "doc_currency": raw_currency,
+        "currency": currency,
+        "remainder_of": field_str(&p, "remainder_of"),
+        "tax_ids": tax_ids,
+        "sellers": sellers,
+        "invoices": invoices,
+        "wht_free": wht_free,
+        "val_10A": field_str(&p, "val_10A"),
+        "payment_exchange_rate": field_str(&p, "payment_exchange_rate"),
+    })
+}
 
 pub fn init_db(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
@@ -47,6 +284,14 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     }
     if !snapshot_cols.iter().any(|c| c == "deleted_by") {
         conn.execute("ALTER TABLE snapshots ADD COLUMN deleted_by TEXT DEFAULT ''", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if !snapshot_cols.iter().any(|c| c == "summary") {
+        conn.execute("ALTER TABLE snapshots ADD COLUMN summary TEXT DEFAULT ''", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if !snapshot_cols.iter().any(|c| c == "summary_version") {
+        conn.execute("ALTER TABLE snapshots ADD COLUMN summary_version INTEGER DEFAULT 0", [])
             .map_err(|e| e.to_string())?;
     }
     conn.execute(
@@ -173,6 +418,29 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         // Backfill document kind + credit-note references for older rows.
         repair_pool_meta(conn)?;
         crate::entries::init_schema(conn)?;
+        // Backfill derived summaries for snapshots saved before summary columns
+        // existed (or written by an older build).
+        let pending: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, data FROM snapshots WHERE summary IS NULL OR summary = '' OR summary_version < 1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        for (id, data) in pending {
+            let summary_json = snapshot_summary(&data).to_string();
+            conn.execute(
+                "UPDATE snapshots SET summary = ?1, summary_version = 1 WHERE id = ?2",
+                params![summary_json, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(())
     })();
     match repair {
@@ -187,9 +455,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 
 pub fn save_snapshot(conn: &Connection, label: &str, notes: &str, data_json: &str) -> Result<i64, String> {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let summary = snapshot_summary(data_json).to_string();
     conn.execute(
-        "INSERT INTO snapshots (label, notes, created_at, data) VALUES (?1, ?2, ?3, ?4)",
-        params![label, notes, now, data_json],
+        "INSERT INTO snapshots (label, notes, created_at, data, summary, summary_version) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+        params![label, notes, now, data_json, summary],
     )
     .map_err(|e| e.to_string())?;
     Ok(conn.last_insert_rowid())
@@ -200,9 +469,10 @@ pub fn update_snapshot(conn: &Connection, id: i64, label: &str, notes: &str, dat
     // the payload and label only, matching the cloud update path; otherwise a
     // local edit jumps to the top of History while the same edit on another
     // device keeps its original date.
+    let summary = snapshot_summary(data_json).to_string();
     let n = conn.execute(
-        "UPDATE snapshots SET label = ?1, notes = ?2, data = ?3 WHERE id = ?4",
-        params![label, notes, data_json, id],
+        "UPDATE snapshots SET label = ?1, notes = ?2, data = ?3, summary = ?4, summary_version = 1 WHERE id = ?5",
+        params![label, notes, data_json, summary, id],
     )
     .map_err(|e| e.to_string())?;
     if n == 0 {
@@ -215,9 +485,10 @@ pub fn update_snapshot(conn: &Connection, id: i64, label: &str, notes: &str, dat
 /// Paid/Unpaid toggle: the document keeps its original position and date in the
 /// History Browser instead of jumping to the top as a full edit would.
 pub fn update_snapshot_data(conn: &Connection, id: i64, data_json: &str) -> Result<(), String> {
+    let summary = snapshot_summary(data_json).to_string();
     let n = conn.execute(
-        "UPDATE snapshots SET data = ?1 WHERE id = ?2",
-        params![data_json, id],
+        "UPDATE snapshots SET data = ?1, summary = ?2, summary_version = 1 WHERE id = ?3",
+        params![data_json, summary, id],
     )
     .map_err(|e| e.to_string())?;
     if n == 0 {
@@ -261,6 +532,51 @@ fn list_snapshots_query(conn: &Connection, search: &str, trashed: bool) -> Resul
                 data_json: row.get(4)?,
                 deleted_at: row.get(5)?,
                 deleted_by: row.get(6)?,
+                summary: None,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        result.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(result)
+}
+
+/// Summary rows for list views: no full JSON payload is read from SQLite.
+pub fn list_snapshot_summaries(conn: &Connection, search: &str) -> Result<Vec<HistoryEntry>, String> {
+    list_snapshot_summary_query(conn, search, false)
+}
+
+fn list_snapshot_summary_query(conn: &Connection, search: &str, trashed: bool) -> Result<Vec<HistoryEntry>, String> {
+    let mut result = Vec::new();
+    let filter = if trashed { "deleted_at IS NOT NULL" } else { "deleted_at IS NULL" };
+    let order = if trashed { "deleted_at DESC, created_at DESC" } else { "created_at DESC" };
+    let search_clause = if search.is_empty() { "" } else { " AND (label LIKE ?1 OR notes LIKE ?1)" };
+    let sql = format!(
+        "SELECT id, label, notes, created_at, summary, deleted_at, deleted_by FROM snapshots WHERE {}{} ORDER BY {}",
+        filter, search_clause, order
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let params_vec: Vec<String> = if search.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("%{}%", search)]
+    };
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params_vec), |row| {
+            let summary_text: Option<String> = row.get(4)?;
+            let summary = summary_text
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                notes: row.get(2)?,
+                created_at: row.get(3)?,
+                data_json: String::new(),
+                deleted_at: row.get(5)?,
+                deleted_by: row.get(6)?,
+                summary,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -2072,5 +2388,64 @@ mod snapshot_trash_tests {
         assert!(cols.iter().any(|c| c == "deleted_by"));
         trash_snapshot(&conn, id, "local").unwrap();
         assert!(list_snapshots(&conn, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn summary_rows_are_stored_listed_and_backfilled() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let data = r#"{
+            "doc_type":"bank","paid":true,"paid_at":"2026-01-01","final_decision":"approve",
+            "doc_serial":"SER-1","seller_tax_ids":["123456789","123456789"],
+            "invoices":[{"invoice_no":"INV-1","amount":100,"seller_tax_id":"123456789","company_name":"ACME","currency":"USD","exchange_rate":"50.5"}],
+            "checklist":{"check_wht_cert":{"s":"pass"}},"wht_rate":"0%"
+        }"#;
+        let id = save_snapshot(&conn, "SER-1", "note", data).unwrap();
+        let rows = list_snapshot_summaries(&conn, "").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].data_json, "", "summary list must not carry the payload");
+        let s = rows[0].summary.as_ref().expect("summary present");
+        assert_eq!(s["paid"], json!(true));
+        assert_eq!(s["doc_type"], json!("bank"));
+        assert_eq!(s["tax_ids"], json!(["123456789"]));
+        assert_eq!(s["sellers"], json!(["ACME"]));
+        assert_eq!(s["currency"], json!("USD"));
+        assert_eq!(s["wht_free"], json!(true));
+        assert_eq!(s["invoices"][0]["no"], json!("INV-1"));
+        assert_eq!(s["invoices"][0]["exchange_rate"], json!(50.5));
+
+        // update_snapshot_data refreshes the derived summary too.
+        update_snapshot_data(&conn, id, r#"{"doc_type":"bank","paid":false,"doc_currency":"EUR"}"#).unwrap();
+        let rows = list_snapshot_summaries(&conn, "SER-1").unwrap();
+        let s = rows[0].summary.as_ref().unwrap();
+        assert_eq!(s["paid"], json!(false));
+        assert_eq!(s["currency"], json!("EUR"));
+        assert!(list_snapshot_summaries(&conn, "missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_backfills_summary_for_old_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                label TEXT NOT NULL,
+                notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                data TEXT NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "OLD-DOC", r#"{"doc_type":"import","draft_no":4,"import_entries":[{"service_name":"Tax ID: 123456789","company_name":"Co","attached_invoice":"INV-9","amount":5}]}"#);
+        init_schema(&conn).unwrap();
+        let rows = list_snapshot_summaries(&conn, "").unwrap();
+        assert_eq!(rows.len(), 1);
+        let s = rows[0].summary.as_ref().expect("backfilled summary");
+        assert_eq!(s["doc_type"], json!("import"));
+        assert_eq!(s["draft_no"], json!(4));
+        assert_eq!(s["invoices"][0]["no"], json!("INV-9"));
+        assert_eq!(s["tax_ids"], json!(["123456789"]));
+        assert_eq!(s["sellers"], json!(["Co"]));
     }
 }

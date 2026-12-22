@@ -382,6 +382,10 @@ pub struct HistoryEntry {
     pub deleted_at: Option<String>,
     #[serde(default)]
     pub deleted_by: Option<String>,
+    /// Lightweight, derived metadata for list views. Present on summary rows
+    /// (which leave `data_json` empty) and optional for backward compatibility.
+    #[serde(default)]
+    pub summary: Option<serde_json::Value>,
 }
 
 
