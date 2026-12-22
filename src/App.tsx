@@ -4416,20 +4416,55 @@ function App() {
               </button>
             </div>
           </div>
-        <div className="card bank-anchor" id="sec-imp-summary">
-          <h3>{t("进口汇总", "Import Summary")}</h3>
-          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit, minmax(220px, 1fr))',gap:16,marginTop:12}}>
-            <Computed label={t("总额 (金额+VAT)", "Grand Total (Amount+VAT)")} value={computed.import_grand_total} highlight />
-            <Computed label={t("净额 (总额-WHT)", "Grand Net (Total-WHT)")} value={computed.import_grand_net} highlight />
-            <Computed label={t("临时工社保 (服务金额 × 0.45%)", "Temp Labour (Services × 0.45%)")} value={computed.import_temp_labour} highlight />
-            <Computed label={t("EGP 金额 (服务 + VAT)", "EGP Amount (Services + VAT)")} value={importSplit.egpInclVat} highlight />
-            <div className="field">
-              <label className="field-label">{t("USD 金额 (服务+VAT+汇率)", "USD Amount (Services + VAT + rate)")}</label>
-              <div className="computed-value highlight" style={{ color: 'var(--green)', borderColor: 'var(--green)' }}>{fmtUsd(importSplit.usdInclVat)}</div>
-              <div className="field-sub" style={{ marginTop: 2 }}>= {fmt(importSplit.usdEgpInclVat)}</div>
+        <div className="card bank-anchor import-summary-card" id="sec-imp-summary">
+          <div className="import-summary-head">
+            <div className="import-summary-heading">
+              <h3>{t("进口汇总", "Import Summary")}</h3>
+              <span>{t("服务商实时合计", "Live totals from service providers")}</span>
             </div>
-            <Computed label={t("VAT 合计", "Total VAT")} value={computed.import_total_vat} highlight />
-            <Computed label={t("WHT 合计", "Total WHT")} value={computed.import_total_wht} highlight />
+            <span className="import-summary-badge"><i />{t("自动计算", "Auto")}</span>
+          </div>
+          <div className="import-summary-heroes">
+            <div className="import-summary-hero is-blue">
+              <span className="is-kicker">{t("EGP 金额", "EGP Amount")}</span>
+              <strong>{fmtShort(importSplit.egpInclVat)}</strong>
+              <span className="is-sub">{t("服务 + VAT", "Services + VAT")}</span>
+              <span className="is-chip">EGP</span>
+            </div>
+            <div className="import-summary-hero is-green">
+              <span className="is-kicker">{t("USD 金额", "USD Amount")}</span>
+              <strong>{fmtUsd(importSplit.usdInclVat)}</strong>
+              <span className="is-sub">≈ EGP {fmtShort(importSplit.usdEgpInclVat)}</span>
+              <span className="is-chip">USD</span>
+            </div>
+            <div className="import-summary-hero is-dark">
+              <span className="is-kicker">{t("总额 (金额+VAT)", "Grand Total")}</span>
+              <strong>{fmtShort(computed.import_grand_total)}</strong>
+              <span className="is-sub">{t("金额 + VAT", "Amount + VAT")}</span>
+              <span className="is-chip">EGP</span>
+            </div>
+          </div>
+          <div className="import-summary-strip">
+            <div className="import-summary-stat is-net">
+              <span className="is-kicker">{t("净额 (总额-WHT)", "Grand Net")}</span>
+              <span className="is-sub">{t("总额 − WHT", "Grand Total − WHT")}</span>
+              <strong className={computed.import_grand_net < 0 ? "is-negative" : ""}>{fmtShort(computed.import_grand_net)}</strong>
+            </div>
+            <div className="import-summary-stat is-vat">
+              <span className="is-kicker">{t("VAT 合计", "Total VAT")}</span>
+              <span className="is-sub">{t("已含在总额中", "Included in total")}</span>
+              <strong>{fmtShort(computed.import_total_vat)}</strong>
+            </div>
+            <div className="import-summary-stat is-wht">
+              <span className="is-kicker">{t("WHT 合计", "Total WHT")}</span>
+              <span className="is-sub">{t("付款时扣除", "Deducted at payment")}</span>
+              <strong>{computed.import_total_wht > 0 ? `−${fmtShort(computed.import_total_wht)}` : fmtShort(computed.import_total_wht)}</strong>
+            </div>
+            <div className="import-summary-stat is-temp">
+              <span className="is-kicker">{t("临时工社保", "Temp Labour")}</span>
+              <span className="is-sub">{t("服务金额 × 0.45%", "Services × 0.45%")}</span>
+              <strong>{fmtShort(computed.import_temp_labour)}</strong>
+            </div>
           </div>
         </div>
       </div>
