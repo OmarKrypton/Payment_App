@@ -627,16 +627,41 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
         }
       });
     } else {
-      const ids = new Set<string>();
-      (p.seller_tax_ids || []).forEach((x: string) => x && x.trim() && ids.add(x.trim()));
-      if (p.seller_tax_id) ids.add(p.seller_tax_id.trim());
+      // A bank document belongs to a supplier only when one of its invoices
+      // names that supplier. `seller_tax_ids` is a document-level scratch list
+      // and can retain an id whose invoice was later removed or replaced; using
+      // it as an independent source attached unrelated documents to suppliers.
+      const invoiceIds = new Set<string>();
       (p.invoices || []).forEach((inv: any) => {
-        if (inv.seller_tax_id) ids.add(String(inv.seller_tax_id).trim());
+        const id = taxIdDigits(inv?.seller_tax_id);
+        if (id) invoiceIds.add(id);
       });
+      const ids = new Set<string>();
+      if (invoiceIds.size > 0) {
+        invoiceIds.forEach((id) => ids.add(id));
+        // Keep a fuller/truncated spelling of an invoice id, but ignore any
+        // document-level id that no invoice actually references.
+        const docIds = new Set<string>();
+        (p.seller_tax_ids || []).forEach((x: string) => x && docIds.add(x.trim()));
+        if (p.seller_tax_id) docIds.add(p.seller_tax_id.trim());
+        for (const raw of docIds) {
+          const id = taxIdDigits(raw);
+          if (!id) continue;
+          if ([...invoiceIds].some((inv) => inv === id || inv.startsWith(id) || inv.endsWith(id) || id.startsWith(inv) || id.endsWith(inv))) {
+            ids.add(id);
+          }
+        }
+      } else {
+        // Legacy/manual documents without per-invoice seller ids still rely on
+        // the document-level list.
+        (p.seller_tax_ids || []).forEach((x: string) => x && x.trim() && ids.add(x.trim()));
+        if (p.seller_tax_id) ids.add(p.seller_tax_id.trim());
+      }
       const companyByTax = new Map<string, string>();
       (p.invoices || []).forEach((inv: any) => {
-        if (inv.seller_tax_id && inv.company_name && !companyByTax.has(String(inv.seller_tax_id).trim())) {
-          companyByTax.set(String(inv.seller_tax_id).trim(), inv.company_name);
+        const id = taxIdDigits(inv?.seller_tax_id);
+        if (id && inv.company_name && !companyByTax.has(id)) {
+          companyByTax.set(id, inv.company_name);
         }
       });
       // One bank document may list the same seller in both truncated and full
@@ -1712,10 +1737,15 @@ const SuppliersTab = memo(function SuppliersTab({
   const FREE_ZONE_DATE = "9999-12-31";
   const isFreeZoneTaxId = (taxId: string): boolean =>
     String(whtCerts[(taxId || "").trim()]?.valid_until || "") === FREE_ZONE_DATE;
-  const supplierIsWhtFree = (s: { taxId: string; whtCert: boolean; docCount: number; whtApplied: boolean }): boolean => {
+  const supplierIsWhtFree = (s: { taxId: string; whtCert: boolean }): boolean => {
     const cert = whtCerts[s.taxId];
-    if (cert && certStatus(s.taxId).level !== "expired") return true;
-    return s.whtCert || (s.docCount > 0 && !s.whtApplied);
+    // An expired registry certificate must not be kept alive by an old document
+    // that happened to record the certificate in the past.
+    if (cert) return certStatus(s.taxId).level !== "expired";
+    // No WHT being withheld is not proof of an exemption: a 0% rate, a missing
+    // rate, or an invoice without WHT all look the same. Only a certificate
+    // recorded in a saved document can stand in for the registry.
+    return s.whtCert;
   };
   const openCertEditor = (taxId: string, name: string) => {
     const existing = whtCerts[taxId]?.valid_until;
@@ -3028,9 +3058,12 @@ function App() {
     const isWhtFreeTaxId = (taxId: string): boolean => {
       const tx = (taxId || "").trim();
       if (!tx) return false;
-      if (hasValidCert(tx)) return true;
+      const cert = whtCerts[tx];
+      // If a registry entry exists, it is authoritative: an expired cert means
+      // the supplier is not currently exempt, even if an old document says so.
+      if (cert) return hasValidCert(tx);
       const s = supplierData.find((x: any) => x.taxId === tx);
-      return !!s?.whtCert || (!!s && s.docCount > 0 && !s.whtApplied);
+      return !!s?.whtCert;
     };
     const docSellerTaxIds = new Set<string>();
     (data.seller_tax_ids || []).forEach((x: string) => { if (x && x.trim()) docSellerTaxIds.add(x.trim()); });
