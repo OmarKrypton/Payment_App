@@ -1083,7 +1083,7 @@ pub fn list_pool_supplier_rows(conn: &Connection) -> Result<Vec<PoolSupplierRow>
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
-            let lines_json: String = r.get(6)?;
+            let lines_json: String = r.get(7)?;
             let rated_lines: Vec<PoolRatedLine> = serde_json::from_str::<Vec<serde_json::Value>>(&lines_json)
                 .unwrap_or_default()
                 .into_iter()
@@ -2321,6 +2321,31 @@ mod pool_supersede_tests {
             .unwrap();
         assert!(!uuid.is_empty());
         assert_eq!(status, "used", "claim must survive the merge");
+    }
+
+    #[test]
+    fn supplier_rows_keep_all_columns_after_adding_uuid() {
+        // Regression: adding `uuid` shifted every following column; reading the
+        // wrong index made rows fail and silently emptied the Suppliers pool.
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO eta_invoices (invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, raw_xml, file_name, doc_status, status, created_at) \
+             VALUES ('INV-7','UUID-7','123456789','ACME','2','B','d','EGP',100,14,0,114,'[{\"description\":\"Freight\",\"vat_rate\":14,\"line_total\":100}]','','7.xml','Valid','used','t')",
+            [],
+        ).unwrap();
+        let rows = list_pool_supplier_rows(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.invoice_id, "INV-7");
+        assert_eq!(r.uuid, "UUID-7");
+        assert_eq!(r.seller_name, "ACME");
+        assert_eq!(r.doc_status, "Valid");
+        assert_eq!(r.net_amount, 100.0);
+        assert_eq!(r.total_vat, 14.0);
+        assert_eq!(r.rated_lines.len(), 1);
+        assert_eq!(r.rated_lines[0].description, "Freight");
+        assert_eq!(r.rated_lines[0].vat_rate, 14.0);
     }
 }
 
