@@ -7,7 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, clearPoolDeletedForDocumentRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -2337,7 +2337,34 @@ function App() {
   const [poolCurrency, setPoolCurrency] = useState("all");
   const [poolDocFilter, setPoolDocFilter] = useState<"all" | "Valid" | "Rejected" | "Cancelled" | "Credit">("all");
   const [poolVisible, setPoolVisible] = useState(150);
-  const [poolImportProgress, setPoolImportProgress] = useState<{ processed: number; total: number; file: string } | null>(null);
+  const [poolImportProgress, setPoolImportProgress] = useState<{ processed: number; total: number; file: string; phase?: string; imported?: number; failed?: number } | null>(null);
+  const [poolUploadProgress, setPoolUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  const [poolPage, setPoolPage] = useState<any | null>(null);
+  const [poolPageNonce, setPoolPageNonce] = useState(0);
+  const poolHeaderStats = useMemo(() => {
+    let invoices = 0, creditNotes = 0, unclaimed = 0, claimed = 0;
+    for (const p of poolList as any[]) {
+      if (isCreditNote(p)) { creditNotes += 1; continue; }
+      invoices += 1;
+      if (p.status === "available" && poolRowUsable(p)) unclaimed += 1;
+      if (p.status === "used") claimed += 1;
+    }
+    return { invoices, creditNotes, unclaimed, claimed };
+  }, [poolList]);
+  const poolFacetData = useMemo(() => {
+    const sellerSet = new Set<string>();
+    const currencySet = new Set<string>();
+    const sellerNameByTax = new Map<string, string>();
+    for (const p of poolList as any[]) {
+      const seller = p.seller_tax_id;
+      if (seller) {
+        sellerSet.add(seller);
+        if (!sellerNameByTax.has(seller)) sellerNameByTax.set(seller, p.seller_name || "");
+      }
+      currencySet.add(p.currency || "EGP");
+    }
+    return { sellers: Array.from(sellerSet), currencies: Array.from(currencySet), sellerNameByTax };
+  }, [poolList]);
   const [resultSearch, setResultSearch] = useState("");
   const [overwriteTarget, setOverwriteTargetState] = useState<SnapshotTarget | null>(null);
   const overwriteTargetRef = useRef<SnapshotTarget | null>(null);
@@ -2715,14 +2742,6 @@ function App() {
     return () => { unlisten.then(f => f()); };
   }, [t, hideOverlay]);
 
-  // Listen for pool import progress updates
-  useEffect(() => {
-    const unlisten = listen<{ processed: number; total: number; file: string }>("pool-import-progress", (event) => {
-      setPoolImportProgress(event.payload);
-    });
-    return () => { unlisten.then(f => f()); };
-  }, []);
-
   const data = formRef.current;
 
   // Buyer TAX ID is the CSCEC registration number shown for the recipient on
@@ -2848,7 +2867,10 @@ function App() {
   // totals. A foreign invoice is converted with its own ETA rate; an invoice
   // whose currency cannot be converted is excluded and reported.
   const docCurrency = (data.doc_currency || "EGP").trim().toUpperCase();
-  const poolByUuid = new Map<string, any>(((poolList as any[]) || []).map((p: any) => [String(p.uuid || ""), p]));
+  const poolByUuid = useMemo(
+    () => new Map<string, any>(((poolList as any[]) || []).map((p: any) => [String(p.uuid || ""), p])),
+    [poolList],
+  );
   const poolForInvoice = (inv: any) => {
     const key = String(inv?.attached_uuid || inv?.uuid || "");
     return key ? poolByUuid.get(key) : undefined;
@@ -3164,7 +3186,10 @@ function App() {
 
   const isImport = data.doc_type === "import";
   const isRemainder = !!data.remainder_of;
-  const availablePoolCount = poolList.filter((p: any) => p.status === "available" && poolRowUsable(p)).length;
+  const availablePoolCount = useMemo(
+    () => poolList.filter((p: any) => p.status === "available" && poolRowUsable(p)).length,
+    [poolList],
+  );
   // EGP vs foreign-currency service split for the Import tab (shared by the
   // summary bar and the Import tab body). Explicit/legacy codes A–D count, E+
   // codes and Nafeza/Commercial/Form 4–6 are excluded; uncoded lines count only
@@ -6374,6 +6399,86 @@ function App() {
     return claimed;
   };
 
+  // Persistent local outbox drain. Imports commit to SQLite immediately and
+  // queue each changed uuid in `pool_upload_queue`; this worker pushes those
+  // rows to Supabase in compact, concurrency-limited batches without blocking
+  // the UI. A failed pass stays queued and retries automatically with backoff.
+  const poolUploadDrainPromiseRef = useRef<Promise<boolean> | null>(null);
+  const poolUploadRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drainPoolUploadQueue = (): Promise<boolean> => {
+    if (poolUploadDrainPromiseRef.current) return poolUploadDrainPromiseRef.current;
+    if (!authUser || !dbReady) return Promise.resolve(false);
+    const run = (async (): Promise<boolean> => {
+      try {
+        const compact = await ensureCompactPoolColumns();
+        const total = await invoke<number>("pending_pool_upload_count");
+        if (total <= 0) {
+          setPoolUploadProgress(null);
+          return true;
+        }
+        setPoolUploadProgress({ done: 0, total });
+        let done = 0;
+        while (true) {
+          const pending = await invoke<{ version: number; invoice: any }[]>("pending_pool_uploads", {
+            limit: compact ? 250 : 40,
+            includeRawXml: !compact,
+          });
+          if (!pending || pending.length === 0) break;
+          const rows = pending.map(({ invoice: r }) => ({
+            ...r,
+            lines_json: r.lines_json || "[]",
+            raw_xml: r.raw_xml || "",
+            exchange_rate: r.exchange_rate || 0,
+            doc_kind: r.doc_kind || "I",
+            references_json: r.references_json || "[]",
+          }));
+          try {
+            await upsertPoolInvoicesRemote(rows as any, {
+              onProgress: (batchDone, batchTotal) => {
+                const approx = done + (batchTotal > 0 ? Math.round((batchDone / batchTotal) * rows.length) : 0);
+                setPoolUploadProgress({ done: Math.min(total, approx), total });
+              },
+            });
+            await invoke("ack_pool_uploads", {
+              refs: pending.map((p) => ({ uuid: p.invoice.uuid, version: p.version })),
+            });
+            done += pending.length;
+            setPoolUploadProgress({ done: Math.min(total, done), total });
+          } catch (e: any) {
+            await invoke("fail_pool_uploads", {
+              failures: pending.map((p) => ({
+                uuid: p.invoice.uuid,
+                error: String(e?.message || e || "upload failed"),
+              })),
+            }).catch(() => {});
+            throw e;
+          }
+        }
+        setPoolUploadProgress(null);
+        if (poolUploadRetryRef.current) {
+          clearTimeout(poolUploadRetryRef.current);
+          poolUploadRetryRef.current = null;
+        }
+        setPoolSyncInfo((prev) => ({ ...prev, ok: true, error: undefined }));
+        if (showPoolRef.current) void refreshPoolList();
+        return true;
+      } catch (e: any) {
+        console.error("pool outbox upload failed", e);
+        setPoolUploadProgress(null);
+        setPoolSyncInfo((prev) => ({ ...prev, ok: false, error: `upload: ${e?.message || e}` }));
+        if (!poolUploadRetryRef.current) {
+          poolUploadRetryRef.current = setTimeout(() => {
+            poolUploadRetryRef.current = null;
+            void drainPoolUploadQueue();
+          }, 15000);
+        }
+        return false;
+      }
+    })();
+    poolUploadDrainPromiseRef.current = run.finally(() => { poolUploadDrainPromiseRef.current = null; });
+    return poolUploadDrainPromiseRef.current;
+  };
+
   // Bidirectional pool sync: pull the cloud pool into local SQLite AND push any
   // local-only invoices up to Supabase. Runs on login/session-restore and when
   // the pool modal opens, so invoices imported on one device (even while logged
@@ -6402,6 +6507,9 @@ function App() {
       return;
     }
     try {
+      // Push locally queued imports/edits first so the metadata pull below sees
+      // them as cloud rows instead of treating them as local-only duplicates.
+      await drainPoolUploadQueue();
       // 0) Retry explicit local unclaims first. They are conditional on the
       //    label that owned the claim, so a newer claim from another device is
       //    never cleared. Rows whose retry still fails are excluded from the
@@ -6528,6 +6636,23 @@ function App() {
             pushFailed = true;
           }
         }
+        // Uploads intentionally omit claim fields so they cannot overwrite a
+        // cloud claim; push claims on freshly created rows conditionally now.
+        if (!pushFailed) {
+          for (const l of newRows) {
+            if (l.status !== "used" || !l.uuid) continue;
+            try {
+              if (await markPoolUsedRemoteIfFree(l.uuid, String(l.used_by_label || "").trim())) {
+                pushed += 1;
+              }
+            } catch (e) {
+              console.error("conditional pool claim after new upload failed", l.uuid, e);
+              info.error = `claim: ${(e as any)?.message || e}`;
+              pushFailed = true;
+              break;
+            }
+          }
+        }
       }
       for (const l of claimRows) {
         if (!l.uuid) continue;
@@ -6637,7 +6762,12 @@ function App() {
           raw_xml: r.raw_xml || "",
           file_name: r.file_name || "",
           ...(r.doc_status ? { doc_status: r.doc_status } : {}),
-          credit_target_uuid: String(r.credit_target_uuid || ""),
+          ...(r.credit_target_uuid !== undefined && r.credit_target_uuid !== null
+            ? { credit_target_uuid: String(r.credit_target_uuid) }
+            : {}),
+          exchange_rate: r.exchange_rate || 0,
+          doc_kind: r.doc_kind || "",
+          references_json: r.references_json || "",
           status: r.status || "available",
           used_by_snapshot_id: null,
           used_by_label: r.used_by_label || "",
@@ -6645,15 +6775,13 @@ function App() {
           delete_requested_by: r.delete_requested_by || "",
           created_at: r.created_at || new Date().toISOString(),
         }));
-        // Chunk the pull too: sending every invoice (with full raw_xml) in a
-        // single Tauri invoke produces a multi-MB IPC payload that can fail
-        // silently, leaving the cloud rows stranded. Small batches keep each
-        // invoke well within IPC limits.
-        const PAGE = 10;
+        // Apply pulled rows in transactional batches; compact rows are small
+        // enough to apply 100 per invoke without blowing up the IPC payload.
+        const PAGE = 100;
         for (let i = 0; i < mapped.length; i += PAGE) {
           const chunk = mapped.slice(i, i + PAGE);
           try {
-            await invoke("sync_pool_from_remote", { invoices: chunk });
+            await invoke("sync_pool_from_remote_batch", { invoices: chunk });
             for (const c of chunk) applied.add(c.uuid);
           } catch (e) {
             console.error("pool pull apply failed", e);
@@ -6701,6 +6829,7 @@ function App() {
   const refreshPoolList = async (): Promise<void> => {
     try {
       setPoolList(await invoke<any[]>("list_invoice_pool_summary"));
+      setPoolPageNonce((n) => n + 1);
       markViewLoaded("pool", "pool");
     } catch (e) {
       console.error("refresh pool list failed", e);
@@ -6718,16 +6847,92 @@ function App() {
     if (!force && isViewFresh("pool", "pool", POOL_FRESH_MS)) return;
     setPoolLoading(true);
     try {
+      // Paint local invoices immediately; cloud reconciliation can take a while
+      // on a 20k pool and must never leave the modal blank.
+      const local = await invoke<any[]>("list_invoice_pool_summary");
+      setPoolList(local);
+      markViewLoaded("pool", "pool");
+      setPoolLoading(false);
       await syncPoolRemote({ force });
       const list = await invoke<any[]>("list_invoice_pool_summary");
       setPoolList(list);
-      markViewLoaded("pool", "pool");
+      setPoolPageNonce((n) => n + 1);
     } catch (e) {
       console.error("list_invoice_pool_summary failed", e);
-      setPoolList([]);
+      if (poolList.length === 0) setPoolList([]);
     }
     setPoolLoading(false);
   };
+
+  // Background pool importer events: progress is throttled by Rust, and the
+  // completion payload contains only counts plus a capped failed-file list.
+  useEffect(() => {
+    const unProgress = listen<any>("pool-import-progress", (event) => {
+      setPoolImportProgress(event.payload);
+    });
+    const unComplete = listen<any>("pool-import-complete", (event) => {
+      const p = event.payload || {};
+      setPoolImportProgress(null);
+      let msg = `${t("已导入", "Imported")} ${Number(p.imported || 0)} ${t("份文档到池", "document(s) to the pool")}`;
+      if (Number(p.inserted || 0) > 0) msg += ` (${t("新增", "new")} ${p.inserted})`;
+      if (Number(p.updated || 0) > 0) msg += ` (${t("更新", "updated")} ${p.updated})`;
+      if (Number(p.creditNotes || 0) > 0) {
+        msg += `\n${p.creditNotes} ${t("份贷项通知单；其引用的发票会自动取消", "credit note(s); the invoices they reference are cancelled automatically")}`;
+      }
+      if (Number(p.failedCount || 0) > 0) {
+        const names = (p.failed || []).slice(0, 3).map((f: any) => f.file).filter(Boolean).join(", ");
+        msg += `\n${t("跳过", "Skipped")} ${p.failedCount}${names ? `: ${names}${p.failedCount > 3 ? "…" : ""}` : ""}`;
+      }
+      if (p.cancelled) msg += `\n${t("已取消剩余文件", "Cancelled remaining files")}`;
+      showAlert(msg);
+      void refreshPoolList();
+      if (authUser) void drainPoolUploadQueue();
+    });
+    const unError = listen<any>("pool-import-error", (event) => {
+      setPoolImportProgress(null);
+      showAlert(`${t("上传失败", "Upload failed")}: ${event?.payload?.error || ""}`);
+    });
+    return () => {
+      unProgress.then((f) => f());
+      unComplete.then((f) => f());
+      unError.then((f) => f());
+    };
+  }, [t, authUser, dbReady]);
+
+  // Server-side filtered page for the pool modal. Only one page crosses IPC
+  // and reaches React even when the pool holds 20k invoices.
+  useEffect(() => {
+    if (!showPool || !dbReady) return;
+    let cancelled = false;
+    const id = setTimeout(async () => {
+      try {
+        const res = await invoke<any>("list_pool_summary_page", {
+          query: {
+            search: poolSearch,
+            tab: poolTab,
+            seller: poolSeller,
+            currency: poolCurrency,
+            dateFrom: poolDateFrom,
+            dateTo: poolDateTo,
+            docFilter: poolDocFilter,
+            offset: 0,
+            limit: poolVisible,
+          },
+        });
+        if (!cancelled) setPoolPage(res);
+      } catch (e) {
+        console.error("list_pool_summary_page failed", e);
+      }
+    }, poolSearch.trim() ? 200 : 0);
+    return () => { cancelled = true; clearTimeout(id); };
+  }, [showPool, dbReady, poolSearch, poolTab, poolSeller, poolCurrency, poolDateFrom, poolDateTo, poolDocFilter, poolVisible, poolPageNonce]);
+
+  useEffect(() => () => {
+    if (poolUploadRetryRef.current) {
+      clearTimeout(poolUploadRetryRef.current);
+      poolUploadRetryRef.current = null;
+    }
+  }, []);
 
   // Auto-sync the pool whenever a user logs in (or a saved session is restored)
   // so invoices imported on any device reach the cloud without needing to open
@@ -7934,6 +8139,7 @@ function App() {
       // changed in the meantime) and mark the pool view fresh again.
       try {
         setPoolList(await invoke<any[]>("list_invoice_pool_summary"));
+        setPoolPageNonce((n) => n + 1);
         markViewLoaded("pool", "pool");
       } catch (e) { console.error("refresh pool after release failed", e); }
       return eligible.length;
@@ -8317,48 +8523,31 @@ function App() {
     }
   };
 
-  const importToPool = async () => {
+  const importToPool = async (mode: "files" | "folder" | "zip" = "files") => {
     if (poolImportProgress) return;
     try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({ multiple: true, filters: [{ name: "XML", extensions: ["xml"] }] });
-      if (!selected) return;
-      const filePaths: string[] = (Array.isArray(selected) ? selected : [selected])
+      let selection: any;
+      if (mode === "folder") {
+        selection = await open({ directory: true, multiple: false });
+      } else if (mode === "zip") {
+        selection = await open({ multiple: false, filters: [{ name: "ZIP archive", extensions: ["zip"] }] });
+      } else {
+        selection = await open({ multiple: true, filters: [{ name: "XML", extensions: ["xml"] }] });
+      }
+      if (!selection) return;
+      const paths: string[] = (Array.isArray(selection) ? selection : [selection])
         .map((f: any) => typeof f === "string" ? f : f.path)
         .filter(Boolean);
-      if (filePaths.length === 0) return;
-      setPoolImportProgress({ processed: 0, total: filePaths.length, file: "" });
-      const res = await invoke<any>("import_to_pool", { filePaths });
-      const imported: any[] = res.imported || [];
-      const failed: any[] = res.failed || [];
-      const cnCount = imported.filter((i: any) => String(i.invoice_type_code || "").toUpperCase() === "C").length;
-      let msg = `${t("已上传", "Uploaded")} ${imported.length} ${t("份文档到池", "document(s) to pool")}`;
-      if (cnCount > 0) {
-        msg += `\n${cnCount} ${t("份贷项通知单；其引用的发票会自动取消", "credit note(s); the invoices they reference are cancelled automatically")}`;
-      }
-      if (failed.length > 0) {
-        const names = failed.slice(0, 3).map((f: any) => f.file).join(", ");
-        msg += `\n${t("跳过", "Skipped")} ${failed.length}: ${names}${failed.length > 3 ? "…" : ""}`;
-      }
-      showAlert(msg);
-      if (authUser && imported.length > 0) {
-        try {
-          const uuids = imported.map((i: any) => i.uuid).filter(Boolean);
-          const rows = await invoke<any[]>("get_pool_invoices_by_uuids", { uuids });
-          await upsertPoolInvoicesRemote(rows);
-          // Re-importing a previously deleted invoice deliberately revives it.
-          for (const row of rows) {
-            if (!row?.invoice_id) continue;
-            try { await clearPoolDeletedForDocumentRemote(row.invoice_id, row.seller_tax_id || ""); }
-            catch (e) { console.error("clear pool tombstone failed", row.invoice_id, e); }
-          }
-        } catch (e) { console.error("upsert pool remote failed", e); }
-      }
-      loadPool();
+      if (paths.length === 0) return;
+      setPoolImportProgress({ processed: 0, total: 0, file: "", phase: "scanning", imported: 0, failed: 0 });
+      // The importer runs on a background Rust thread with its own connection,
+      // batched transactions, throttled progress and a minimal completion event
+      // (counts + capped failures) instead of returning every parsed invoice.
+      await invoke("start_pool_import", { paths });
     } catch (e: any) {
-      showAlert(`${t("上传失败", "Upload failed")}: ${e.message || e}`);
+      setPoolImportProgress(null);
+      showAlert(`${t("上传失败", "Upload failed")}: ${e?.message || e}`);
     }
-    setPoolImportProgress(null);
   };
 
   const isInvoiceUsable = (id: number) => {
@@ -9867,17 +10056,23 @@ function App() {
           <div className="modal history-modal pool-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>{t("发票池", "Invoice Pool")} <span className="history-count">
-                {poolList.filter((p: any) => !isCreditNote(p)).length} {t("张发票", "invoices")}
-                {poolList.some((p: any) => isCreditNote(p)) ? ` · ${poolList.filter((p: any) => isCreditNote(p)).length} ${t("张贷项通知单", "credit notes")}` : ""}
-                {" · "}{poolList.filter((p: any) => p.status === 'available' && poolRowUsable(p)).length} {t("未认领", "unclaimed")}
-                {" · "}{poolList.filter((p: any) => p.status === 'used' && !isCreditNote(p)).length} {t("已认领", "claimed")}
+                {poolHeaderStats.invoices} {t("张发票", "invoices")}
+                {poolHeaderStats.creditNotes > 0 ? ` · ${poolHeaderStats.creditNotes} ${t("张贷项通知单", "credit notes")}` : ""}
+                {" · "}{poolHeaderStats.unclaimed} {t("未认领", "unclaimed")}
+                {" · "}{poolHeaderStats.claimed} {t("已认领", "claimed")}
               </span></h3>
               <button className="modal-close" onClick={() => setShowPool(false)}>✕</button>
             </div>
             <div className="pool-body">
               <div className="pool-toolbar">
-                <button className="hc-btn pri" onClick={importToPool} disabled={!!poolImportProgress}>
+                <button className="hc-btn pri" onClick={() => importToPool("files")} disabled={!!poolImportProgress}>
                   {poolImportProgress ? t("上传中…", "Uploading…") : `＋ ${t("上传XML", "Upload XML")}`}
+                </button>
+                <button className="hc-btn" onClick={() => importToPool("folder")} disabled={!!poolImportProgress} title={t("递归导入文件夹中的所有 XML 文件", "Recursively import every XML file in a folder")}>
+                  {t("上传文件夹", "Upload Folder")}
+                </button>
+                <button className="hc-btn" onClick={() => importToPool("zip")} disabled={!!poolImportProgress} title={t("导入 ZIP 压缩包中的所有 XML 文件", "Import every XML file inside a ZIP archive")}>
+                  {t("上传 ZIP", "Upload ZIP")}
                 </button>
                 <button className="hc-btn" onClick={async () => {
                   setPoolLoading(true);
@@ -9908,9 +10103,12 @@ function App() {
                 const pct = pp.total > 0 ? Math.round((pp.processed / pp.total) * 100) : 0;
                 return (
                   <div>
-                    <div style={{display:'flex',justifyContent:'space-between',fontSize:11,marginBottom:4,color:'var(--text-secondary)'}}>
-                      <span>{t("正在导入发票到池", "Importing invoices into pool")}…</span>
-                      <span style={{fontFamily:'var(--font-mono)',fontWeight:600}}>{pp.processed}/{pp.total} ({pct}%)</span>
+                    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',fontSize:11,marginBottom:4,color:'var(--text-secondary)'}}>
+                      <span>{pp.total > 0 ? `${t("正在导入发票到池", "Importing invoices into pool")}…` : t("正在扫描文件", "Scanning files") + "…"}</span>
+                      <span style={{display:'flex',alignItems:'center',gap:8}}>
+                        <span style={{fontFamily:'var(--font-mono)',fontWeight:600}}>{pp.processed}/{pp.total} ({pct}%)</span>
+                        <button className="hc-btn hc-danger" onClick={() => { void invoke("cancel_pool_import"); }}>{t("取消", "Cancel")}</button>
+                      </span>
                     </div>
                     <div className="pool-progress-track">
                       <div className="pool-progress-fill" style={{width:`${pct}%`}} />
@@ -9918,6 +10116,21 @@ function App() {
                     {pp.file && (
                       <div style={{fontSize:10,color:'var(--text-muted)',marginTop:3,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>📄 {pp.file}</div>
                     )}
+                  </div>
+                );
+              })()}
+              {poolUploadProgress && (() => {
+                const up = poolUploadProgress;
+                const pct = up.total > 0 ? Math.round((up.done / up.total) * 100) : 0;
+                return (
+                  <div style={{marginTop:6}}>
+                    <div style={{display:'flex',justifyContent:'space-between',fontSize:11,marginBottom:4,color:'var(--text-secondary)'}}>
+                      <span>{t("后台同步到云端", "Syncing to cloud in background")}…</span>
+                      <span style={{fontFamily:'var(--font-mono)',fontWeight:600}}>{up.done}/{up.total} ({pct}%)</span>
+                    </div>
+                    <div className="pool-progress-track">
+                      <div className="pool-progress-fill" style={{width:`${pct}%`}} />
+                    </div>
                   </div>
                 );
               })()}
@@ -9932,62 +10145,38 @@ function App() {
                 onChange={e => setPoolSearch(e.target.value)}
               />
               {(() => {
-                const q = poolSearch.trim().replace(/\s+/g, " ").toLowerCase();
-                const sellers = Array.from(new Set(poolList.map((p: any) => p.seller_tax_id).filter(Boolean))) as string[];
-                const currencies = Array.from(new Set(poolList.map((p: any) => p.currency || 'EGP').filter(Boolean))) as string[];
-                const sellerNameByTax = new Map<string, string>();
-                for (const p of poolList) { const s = p.seller_tax_id; if (s && !sellerNameByTax.has(s)) sellerNameByTax.set(s, p.seller_name || ""); }
-                const base = poolList.filter((p: any) => {
-                  if (q) {
-                    const hay = [p.invoice_id, p.seller_tax_id, p.seller_name, p.file_name || "", p.used_by_label || ""].join(" ").replace(/\s+/g, " ").toLowerCase();
-                    if (!hay.includes(q)) return false;
-                  }
-                  if (poolSeller !== 'all' && (p.seller_tax_id || '') !== poolSeller) return false;
-                  if (poolCurrency !== 'all' && (p.currency || 'EGP') !== poolCurrency) return false;
-                  if (poolDateFrom && p.issue_date && p.issue_date < poolDateFrom) return false;
-                  if (poolDateTo && p.issue_date && p.issue_date > poolDateTo) return false;
-                  return true;
-                });
-                const effDocFilter = poolDocFilter;
-                const tabBase = poolTab === 'all'
-                  ? base
-                  : base.filter((p: any) => !isCreditNote(p) && p.status === (poolTab === 'unclaimed' ? 'available' : 'used'));
-                const statusCounts = { Valid: 0, Rejected: 0, Cancelled: 0, Credit: 0 };
-                for (const p of tabBase) {
-                  if (isCreditNote(p)) { statusCounts.Credit++; continue; }
-                  if (isCancelledByCredit(p) || (p.doc_status || "Valid") === "Cancelled") {
-                    statusCounts.Cancelled++;
-                  } else if ((p.doc_status || "Valid") === "Rejected") {
-                    statusCounts.Rejected++;
-                  } else {
-                    statusCounts.Valid++;
-                  }
-                }
-                const filtered = effDocFilter === 'all' ? tabBase
-                  : effDocFilter === 'Credit' ? tabBase.filter((p: any) => isCreditNote(p))
-                  : effDocFilter === 'Cancelled' ? tabBase.filter((p: any) => !isCreditNote(p) && (isCancelledByCredit(p) || (p.doc_status || "Valid") === "Cancelled"))
-                  : effDocFilter === 'Valid' ? tabBase.filter((p: any) => !isCreditNote(p) && !isCancelledByCredit(p) && (p.doc_status || "Valid") === "Valid")
-                  : tabBase.filter((p: any) => !isCreditNote(p) && (p.doc_status || "Valid") === effDocFilter);
-                const unclaimed = base.filter((p: any) => p.status === 'available' && !isCreditNote(p));
-                const claimed = base.filter((p: any) => p.status === 'used' && !isCreditNote(p));
-                const shown = filtered;
+                const { sellers, currencies, sellerNameByTax } = poolFacetData;
+                const page = poolPage;
+                const pageStatus = page?.status_counts || { Valid: 0, Rejected: 0, Cancelled: 0, Credit: 0 };
+                const statusCounts = {
+                  Valid: Number(pageStatus.Valid || 0),
+                  Rejected: Number(pageStatus.Rejected || 0),
+                  Cancelled: Number(pageStatus.Cancelled || 0),
+                  Credit: Number(pageStatus.Credit || 0),
+                };
+                const baseLength = Number(page?.base_total ?? poolList.length);
+                const unclaimedCount = Number(page?.unclaimed ?? 0);
+                const claimedCount = Number(page?.claimed ?? 0);
+                const tabBaseLength = statusCounts.Valid + statusCounts.Rejected + statusCounts.Cancelled + statusCounts.Credit;
+                const shown = (page?.rows || []) as any[];
+                const totalFiltered = Number(page?.total ?? 0);
                 const selectedIds = shown.filter((p: any) => p.status === 'available' && poolRowUsable(p) && poolSelected.has(p.id)).map((p: any) => p.id);
                 return (
                   <>
                     <div className="pool-seg">
                       <button className={poolTab === 'all' ? 'active' : ''} onClick={() => setPoolTab('all')}>
-                        {t("全部", "All")} ({base.length})
+                        {t("全部", "All")} ({baseLength})
                       </button>
                       <button className={poolTab === 'unclaimed' ? 'active' : ''} onClick={() => setPoolTab('unclaimed')}>
-                        {t("未认领", "Unclaimed")} ({unclaimed.length})
+                        {t("未认领", "Unclaimed")} ({unclaimedCount})
                       </button>
                       <button className={poolTab === 'claimed' ? 'active' : ''} onClick={() => setPoolTab('claimed')}>
-                        {t("已认领", "Claimed")} ({claimed.length})
+                        {t("已认领", "Claimed")} ({claimedCount})
                       </button>
                     </div>
                     <div className="pool-chips">
                       {([
-                        ["all", t("全部", "All"), tabBase.length, "#3b82f6"],
+                        ["all", t("全部", "All"), tabBaseLength, "#3b82f6"],
                         ["Valid", t("有效", "Valid"), statusCounts.Valid, "var(--green)"],
                         ["Rejected", t("已拒绝", "Rejected"), statusCounts.Rejected, "var(--red)"],
                         ["Cancelled", t("已取消", "Cancelled"), statusCounts.Cancelled, "#64748b"],
@@ -10024,9 +10213,9 @@ function App() {
                         <div className="history-empty">{t("加载中...", "Loading...")}</div>
                       ) : poolList.length === 0 ? (
                         <div className="history-empty">{t("发票池为空，上传XML发票以开始", "Pool is empty. Upload XML invoices to get started.")}</div>
-                      ) : shown.length === 0 ? (
-                        <div className="history-empty">{t("无匹配结果", "No matching invoices")}</div>
-                      ) : shown.slice(0, poolVisible).map((p: any) => {
+                      ) : totalFiltered === 0 ? (
+                        <div className="history-empty">{page ? t("无匹配结果", "No matching invoices") : t("加载中...", "Loading...")}</div>
+                      ) : shown.map((p: any) => {
                         const pendingDelete = p.delete_requested_at != null;
                         const docStatus = p.doc_status || "Valid";
                         const credit = isCreditNote(p);
@@ -10199,9 +10388,9 @@ function App() {
                         </div>
                         );
                       })}
-                      {!poolLoading && shown.length > poolVisible && (
+                      {!poolLoading && page?.has_more && (
                         <button className="hc-btn pool-more" onClick={() => setPoolVisible(v => v + 150)}>
-                          {t("显示更多", "Show more")} ({shown.length - poolVisible})
+                          {t("显示更多", "Show more")} ({Math.max(0, totalFiltered - shown.length)})
                         </button>
                       )}
                     </div>

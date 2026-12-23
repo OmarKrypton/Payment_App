@@ -8,6 +8,7 @@ mod history;
 mod importer;
 mod models;
 mod native_update;
+mod pool_import;
 
 use models::{CalcResult, FormData, HistoryEntry};
 use excel::HistoryExportRow;
@@ -404,6 +405,48 @@ fn sync_pool_from_remote(state: tauri::State<'_, DbState>, invoices: Vec<history
     Ok(())
 }
 
+#[tauri::command(async)]
+fn sync_pool_from_remote_batch(state: tauri::State<'_, DbState>, invoices: Vec<history::PoolInvoice>) -> Result<usize, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::sync_pool_from_remote_batch(conn, &invoices)
+}
+
+#[tauri::command(async)]
+fn list_pool_summary_page(state: tauri::State<'_, DbState>, query: history::PoolPageQuery) -> Result<history::PoolSummaryPage, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::list_pool_summary_page(conn, &query)
+}
+
+#[tauri::command(async)]
+fn pending_pool_uploads(state: tauri::State<'_, DbState>, limit: i64, include_raw_xml: bool) -> Result<Vec<history::QueuedPoolUpload>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::pending_pool_uploads(conn, limit, include_raw_xml)
+}
+
+#[tauri::command(async)]
+fn pending_pool_upload_count(state: tauri::State<'_, DbState>) -> Result<i64, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::pending_pool_upload_count(conn)
+}
+
+#[tauri::command(async)]
+fn ack_pool_uploads(state: tauri::State<'_, DbState>, refs: Vec<history::PoolUploadRef>) -> Result<usize, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::ack_pool_uploads(conn, &refs)
+}
+
+#[tauri::command(async)]
+fn fail_pool_uploads(state: tauri::State<'_, DbState>, failures: Vec<history::PoolUploadFailure>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::fail_pool_uploads(conn, &failures)
+}
+
 #[tauri::command]
 fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json: String) -> Result<Vec<eta_xml::ValidationResult>, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
@@ -783,6 +826,14 @@ pub fn run() {
             reject_pool_delete,
             set_credit_note_target,
             sync_pool_from_remote,
+            sync_pool_from_remote_batch,
+            list_pool_summary_page,
+            pending_pool_uploads,
+            pending_pool_upload_count,
+            ack_pool_uploads,
+            fail_pool_uploads,
+            pool_import::start_pool_import,
+            pool_import::cancel_pool_import,
             validate_from_pool,
             import_daily_entries,
             list_daily_entries,

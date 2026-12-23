@@ -261,6 +261,10 @@ pub fn init_db(db_path: &Path) -> Result<Connection, String> {
     // instead of failing the whole startup with SQLITE_BUSY.
     conn.busy_timeout(std::time::Duration::from_secs(15))
         .map_err(|e| e.to_string())?;
+    // WAL lets the background importer/sync worker read and write alongside the
+    // UI connection instead of blocking the whole app on a single writer lock.
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -415,6 +419,23 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE eta_invoices ADD COLUMN credit_target_uuid TEXT DEFAULT ''", [])
             .map_err(|e| e.to_string())?;
     }
+    // Persistent local -> cloud upload outbox. Importing/updating a pool row
+    // only bumps a tiny queue row inside the same SQLite transaction; a worker
+    // drains it in compact batches later, so a 20,000-file import never waits
+    // on thousands of sequential Supabase requests (and survives restarts).
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_upload_queue (
+            uuid TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            enqueued_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pool_upload_queue_order
+            ON pool_upload_queue(updated_at);",
+    )
+    .map_err(|e| e.to_string())?;
     // These repairs used to run one statement per row in autocommit mode. On
     // Windows (especially with antivirus scanning the database) that can take
     // long enough for the window to be marked "Not Responding". One transaction
@@ -908,6 +929,33 @@ pub fn normalize_synthetic_uuids(conn: &Connection) -> Result<usize, String> {
     Ok(changed)
 }
 
+fn queue_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Mark a local pool row as needing an upload. Every re-import bumps `version`
+/// so an upload that races with a newer import cannot acknowledge the new
+/// version away.
+pub fn enqueue_pool_upload(conn: &Connection, uuid: &str) -> Result<(), String> {
+    let uuid = uuid.trim();
+    if uuid.is_empty() {
+        return Ok(());
+    }
+    let now = queue_timestamp();
+    conn.execute(
+        "INSERT INTO pool_upload_queue (uuid, version, attempts, last_error, enqueued_at, updated_at)
+         VALUES (?1, 1, 0, '', ?2, ?2)
+         ON CONFLICT(uuid) DO UPDATE SET
+            version = version + 1,
+            attempts = 0,
+            last_error = '',
+            updated_at = excluded.updated_at",
+        params![uuid, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn add_to_pool(conn: &Connection, invoice: &EtaInvoice, raw_xml: &str, file_name: &str) -> Result<PoolAddOutcome, String> {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let lines_json = serde_json::to_string(&invoice.lines).unwrap_or_else(|_| "[]".to_string());
@@ -937,6 +985,7 @@ pub fn add_to_pool(conn: &Connection, invoice: &EtaInvoice, raw_xml: &str, file_
                 raw_xml, file_name, incoming_status, invoice.exchange_rate, doc_kind, references_json
             ],
         ).map_err(|e| e.to_string())?;
+        enqueue_pool_upload(conn, &final_uuid)?;
         return Ok(PoolAddOutcome::Updated(id));
     }
 
@@ -951,6 +1000,7 @@ pub fn add_to_pool(conn: &Connection, invoice: &EtaInvoice, raw_xml: &str, file_
             doc_kind, references_json
         ],
     ).map_err(|e| e.to_string())?;
+    enqueue_pool_upload(conn, &resolved)?;
     Ok(PoolAddOutcome::Inserted(conn.last_insert_rowid()))
 }
 
@@ -1287,7 +1337,7 @@ pub fn list_pool_detail(conn: &Connection) -> Result<Vec<PoolInvoiceDetail>, Str
 
 /// Lightweight pool row for the list UI — excludes raw_xml and lines_json
 /// which are large and not needed for display.
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PoolInvoiceSummary {
     pub id: i64,
     pub invoice_id: String,
@@ -1634,6 +1684,7 @@ pub fn set_credit_note_target(conn: &Connection, credit_uuid: &str, target_uuid:
         "UPDATE eta_invoices SET credit_target_uuid=?2 WHERE uuid=?1",
         params![credit_key, target_key],
     ).map_err(|e| e.to_string())?;
+    enqueue_pool_upload(conn, &credit_key)?;
     Ok(())
 }
 
@@ -1731,8 +1782,15 @@ pub fn clean_unlabelled_claims(conn: &Connection) -> Result<usize, String> {
 }
 
 pub fn delete_from_pool(conn: &Connection, id: i64) -> Result<(), String> {
+    let uuid: Option<String> = conn
+        .query_row("SELECT uuid FROM eta_invoices WHERE id = ?1", params![id], |r| r.get(0))
+        .ok();
     conn.execute("DELETE FROM eta_invoices WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    if let Some(uuid) = uuid {
+        conn.execute("DELETE FROM pool_upload_queue WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1807,7 +1865,7 @@ pub fn sync_pool_from_remote(conn: &Connection, inv: &PoolInvoice) -> Result<(),
              raw_xml = CASE WHEN ?15 = '' THEN raw_xml ELSE ?15 END, file_name=?16,
              doc_status = CASE WHEN ?17 IS NULL OR ?17 = '' THEN doc_status ELSE ?17 END,
              status=?18, used_by_label=?19, delete_requested_at=?20, delete_requested_by=?21,
-             exchange_rate=?22,
+             exchange_rate = CASE WHEN ?22 > 0 THEN ?22 ELSE exchange_rate END,
              doc_kind = CASE WHEN ?23 = '' THEN doc_kind ELSE ?23 END,
              references_json = CASE WHEN ?24 = '' THEN references_json ELSE ?24 END,
              credit_target_uuid = CASE WHEN ?25 IS NULL THEN credit_target_uuid ELSE ?25 END
@@ -1839,6 +1897,296 @@ pub fn sync_pool_from_remote(conn: &Connection, inv: &PoolInvoice) -> Result<(),
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+/// Apply a pulled batch of cloud pool rows inside one SQLite transaction. The
+/// pool sync pulls many rows at once; committing per row made a large initial
+/// pull feel frozen and amplified disk fsyncs.
+pub fn sync_pool_from_remote_batch(conn: &Connection, invoices: &[PoolInvoice]) -> Result<usize, String> {
+    if invoices.is_empty() { return Ok(0); }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<usize, String> {
+        for inv in invoices {
+            sync_pool_from_remote(conn, inv)?;
+        }
+        Ok(invoices.len())
+    })();
+    match result {
+        Ok(n) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueuedPoolUpload {
+    pub version: i64,
+    pub invoice: PoolInvoice,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PoolUploadRef {
+    pub uuid: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PoolUploadFailure {
+    pub uuid: String,
+    pub error: String,
+}
+
+/// Oldest queued uploads first, one row per invoice uuid. When the cloud has
+/// compact columns the worker passes `include_raw_xml=false` so the XML never
+/// needs to be read into memory or shipped over the network.
+pub fn pending_pool_uploads(conn: &Connection, limit: i64, include_raw_xml: bool) -> Result<Vec<QueuedPoolUpload>, String> {
+    let limit = limit.max(1).min(2000);
+    let mut stmt = conn.prepare(
+        "SELECT q.uuid, q.version FROM pool_upload_queue q
+         JOIN eta_invoices e ON e.uuid = q.uuid
+         ORDER BY q.updated_at ASC, q.uuid ASC LIMIT ?1"
+    ).map_err(|e| e.to_string())?;
+    let entries: Vec<(String, i64)> = stmt
+        .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    let mut out = Vec::with_capacity(entries.len());
+    for (uuid, version) in entries {
+        let raw_expr = if include_raw_xml { "raw_xml" } else { "''" };
+        let sql = format!(
+            "SELECT id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, {}, file_name, doc_status, status, used_by_snapshot_id, used_by_label, delete_requested_at, delete_requested_by, created_at, exchange_rate, doc_kind, references_json, credit_target_uuid FROM eta_invoices WHERE uuid = ?1",
+            raw_expr
+        );
+        let inv = conn.query_row(&sql, params![uuid], |row| {
+            Ok(PoolInvoice {
+                id: row.get(0)?,
+                invoice_id: row.get(1)?,
+                uuid: row.get(2)?,
+                seller_tax_id: row.get(3)?,
+                seller_name: row.get(4)?,
+                buyer_tax_id: row.get(5)?,
+                buyer_name: row.get(6)?,
+                issue_date: row.get(7)?,
+                currency: row.get(8)?,
+                net_amount: row.get(9)?,
+                total_vat: row.get(10)?,
+                total_wht: row.get(11)?,
+                grand_total: row.get(12)?,
+                lines_json: row.get(13)?,
+                raw_xml: row.get(14)?,
+                file_name: row.get(15)?,
+                doc_status: row.get(16)?,
+                status: row.get(17)?,
+                used_by_snapshot_id: row.get(18)?,
+                used_by_label: row.get(19)?,
+                delete_requested_at: row.get(20)?,
+                delete_requested_by: row.get(21)?,
+                created_at: row.get(22)?,
+                exchange_rate: row.get(23).unwrap_or(0.0),
+                doc_kind: row.get(24).unwrap_or_default(),
+                references_json: row.get(25).unwrap_or_else(|_| "[]".to_string()),
+                credit_target_uuid: row.get(26).ok(),
+            })
+        }).map_err(|e| e.to_string())?;
+        out.push(QueuedPoolUpload { version, invoice: inv });
+    }
+    Ok(out)
+}
+
+/// Acknowledge uploaded rows. The version guard means an edit made while the
+/// upload was in flight stays queued for the next pass.
+pub fn ack_pool_uploads(conn: &Connection, refs: &[PoolUploadRef]) -> Result<usize, String> {
+    if refs.is_empty() { return Ok(0); }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<usize, String> {
+        let mut stmt = conn.prepare("DELETE FROM pool_upload_queue WHERE uuid = ?1 AND version = ?2").map_err(|e| e.to_string())?;
+        let mut n = 0usize;
+        for r in refs {
+            n += stmt.execute(params![r.uuid, r.version]).map_err(|e| e.to_string())?;
+        }
+        Ok(n)
+    })();
+    match result {
+        Ok(n) => { conn.execute_batch("COMMIT").map_err(|e| e.to_string())?; Ok(n) }
+        Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e) }
+    }
+}
+
+pub fn fail_pool_uploads(conn: &Connection, failures: &[PoolUploadFailure]) -> Result<(), String> {
+    if failures.is_empty() { return Ok(()); }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut stmt = conn.prepare(
+            "UPDATE pool_upload_queue SET attempts = attempts + 1, last_error = ?3, updated_at = ?4 WHERE uuid = ?1 AND version = ?2"
+        ).map_err(|e| e.to_string())?;
+        let now = queue_timestamp();
+        for f in failures {
+            // fail_pool_uploads callers pass only uuid+error; bump for the
+            // current queued version if one exists, without waking newer edits
+            // out of order. Version is read from the queue itself.
+            let version: Option<i64> = conn.query_row(
+                "SELECT version FROM pool_upload_queue WHERE uuid = ?1", params![f.uuid], |r| r.get(0)
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some(v) = version {
+                stmt.execute(params![f.uuid, v, f.error, now]).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => { conn.execute_batch("COMMIT").map_err(|e| e.to_string())?; Ok(()) }
+        Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e) }
+    }
+}
+
+pub fn pending_pool_upload_count(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pool_upload_queue q JOIN eta_invoices e ON e.uuid = q.uuid",
+        [],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolPageQuery {
+    #[serde(default)]
+    pub search: String,
+    #[serde(default = "default_all")]
+    pub tab: String,
+    #[serde(default = "default_all")]
+    pub seller: String,
+    #[serde(default = "default_all")]
+    pub currency: String,
+    #[serde(default)]
+    pub date_from: String,
+    #[serde(default)]
+    pub date_to: String,
+    #[serde(default = "default_all")]
+    pub doc_filter: String,
+    #[serde(default)]
+    pub offset: i64,
+    #[serde(default = "default_page_limit")]
+    pub limit: i64,
+}
+
+fn default_all() -> String { "all".to_string() }
+fn default_page_limit() -> i64 { 150 }
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PoolPageStatusCounts {
+    #[serde(rename = "Valid")]
+    pub valid: i64,
+    #[serde(rename = "Rejected")]
+    pub rejected: i64,
+    #[serde(rename = "Cancelled")]
+    pub cancelled: i64,
+    #[serde(rename = "Credit")]
+    pub credit: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PoolSummaryPage {
+    pub rows: Vec<PoolInvoiceSummary>,
+    pub total: i64,
+    pub base_total: i64,
+    pub offset: i64,
+    pub limit: i64,
+    pub has_more: bool,
+    pub status_counts: PoolPageStatusCounts,
+    pub unclaimed: i64,
+    pub claimed: i64,
+}
+
+/// Server-side filtered/sorted page for the Invoice Pool modal. Filtering a
+/// 20k-row pool in React on every keystroke was the main UI stall after an
+/// import. The response only ships the visible page.
+pub fn list_pool_summary_page(conn: &Connection, query: &PoolPageQuery) -> Result<PoolSummaryPage, String> {
+    let all = list_pool_summary(conn)?;
+    let q = query.search.trim().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let tab = query.tab.trim().to_lowercase();
+    let seller = query.seller.trim();
+    let currency = query.currency.trim().to_uppercase();
+    let doc_filter = query.doc_filter.trim().to_lowercase();
+    let date_from = query.date_from.trim().to_string();
+    let date_to = query.date_to.trim().to_string();
+
+    let base: Vec<&PoolInvoiceSummary> = all.iter().filter(|p| {
+        if !q.is_empty() {
+            let hay = format!("{} {} {} {} {}", p.invoice_id, p.seller_tax_id, p.seller_name, p.file_name, p.used_by_label)
+                .split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if !hay.contains(&q) { return false; }
+        }
+        if seller != "" && seller != "all" && p.seller_tax_id != seller { return false; }
+        if currency != "" && currency != "ALL" && currency_key(&p.currency) != currency_key(&currency) { return false; }
+        if !date_from.is_empty() && !p.issue_date.is_empty() && p.issue_date < date_from { return false; }
+        if !date_to.is_empty() && !p.issue_date.is_empty() && p.issue_date > date_to { return false; }
+        true
+    }).collect();
+
+    let base_total = base.len() as i64;
+    let mut status_counts = PoolPageStatusCounts::default();
+    let mut unclaimed = 0i64;
+    let mut claimed = 0i64;
+    let mut tab_base: Vec<&PoolInvoiceSummary> = Vec::new();
+    for p in &base {
+        let credit = pool_doc_kind_is_credit(&p.doc_kind);
+        if !credit && p.status == "available" { unclaimed += 1; }
+        if !credit && p.status == "used" { claimed += 1; }
+        let in_tab = if tab == "unclaimed" {
+            !credit && p.status == "available"
+        } else if tab == "claimed" {
+            !credit && p.status == "used"
+        } else { true };
+        if !in_tab { continue; }
+        if credit { status_counts.credit += 1; }
+        else if p.cancelled || p.doc_status.eq_ignore_ascii_case("Cancelled") { status_counts.cancelled += 1; }
+        else if p.doc_status.eq_ignore_ascii_case("Rejected") { status_counts.rejected += 1; }
+        else { status_counts.valid += 1; }
+        tab_base.push(p);
+    }
+
+    let filtered: Vec<&PoolInvoiceSummary> = tab_base.into_iter().filter(|p| {
+        let credit = pool_doc_kind_is_credit(&p.doc_kind);
+        let status = if p.doc_status.is_empty() { "valid".to_string() } else { p.doc_status.to_lowercase() };
+        match doc_filter.as_str() {
+            "" | "all" => true,
+            "credit" => credit,
+            "cancelled" => !credit && (p.cancelled || status == "cancelled"),
+            "valid" => !credit && !p.cancelled && status == "valid",
+            "rejected" => !credit && status == "rejected",
+            _ => true,
+        }
+    }).collect();
+
+    let total = filtered.len() as i64;
+    let offset = query.offset.max(0);
+    let limit = query.limit.clamp(1, 5000);
+    let start = offset.min(total) as usize;
+    let end = (offset.saturating_add(limit)).min(total) as usize;
+    let rows = filtered[start..end].iter().map(|p| (*p).clone()).collect();
+    Ok(PoolSummaryPage {
+        rows,
+        total,
+        base_total,
+        offset,
+        limit,
+        has_more: offset.saturating_add(limit) < total,
+        status_counts,
+        unclaimed,
+        claimed,
+    })
+}
+
+fn pool_doc_kind_is_credit(doc_kind: &str) -> bool {
+    doc_kind.trim().eq_ignore_ascii_case("C")
+}
+
 
 #[cfg(test)]
 mod pool_supersede_tests {
@@ -1877,6 +2225,134 @@ mod pool_supersede_tests {
             params![uuid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).unwrap()
+    }
+
+    #[test]
+    fn outbox_enqueues_versions_and_acknowledges_only_current() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut inv = sample("INV-Q1", "12345678-1234-1234-1234-123456789012", "Valid");
+        inv.invoice_type_code = "I".into();
+        let u = inv.uuid.clone();
+        add_to_pool(&conn, &inv, "<xml>one</xml>", "a.xml").unwrap();
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 1);
+        let pend = pending_pool_uploads(&conn, 10, false).unwrap();
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0].invoice.raw_xml, "", "compact mode must not read raw_xml");
+        assert_eq!(pend[0].version, 1);
+        // Re-import bumps the version and resets attempts.
+        add_to_pool(&conn, &inv, "<xml>two</xml>", "a.xml").unwrap();
+        let pend = pending_pool_uploads(&conn, 10, true).unwrap();
+        assert_eq!(pend[0].version, 2);
+        assert_eq!(pend[0].invoice.raw_xml, "<xml>two</xml>");
+        fail_pool_uploads(&conn, &[PoolUploadFailure { uuid: u.clone(), error: "offline".into() }]).unwrap();
+        let attempts: i64 = conn.query_row("SELECT attempts FROM pool_upload_queue WHERE uuid=?1", params![u], |r| r.get(0)).unwrap();
+        assert_eq!(attempts, 1);
+        // Stale ack for version 1 must not clear version 2.
+        let acked = ack_pool_uploads(&conn, &[PoolUploadRef { uuid: u.clone(), version: 1 }]).unwrap();
+        assert_eq!(acked, 0);
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 1);
+        let acked = ack_pool_uploads(&conn, &[PoolUploadRef { uuid: u.clone(), version: 2 }]).unwrap();
+        assert_eq!(acked, 1);
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn outbox_is_removed_when_pool_row_is_deleted() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let inv = sample("INV-Q2", "22345678-1234-1234-1234-123456789012", "Valid");
+        let id = match add_to_pool(&conn, &inv, "<xml/>", "b.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 1);
+        delete_from_pool(&conn, id).unwrap();
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn pool_summary_page_server_paginates_filters_and_counts() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        for i in 0..5 {
+            let mut inv = sample(&format!("INV-P{}", i), &format!("3234567{}-1234-1234-1234-123456789012", i), "Valid");
+            inv.seller_tax_id = if i < 3 { "111".into() } else { "222".into() };
+            inv.seller_name = if i < 3 { "Alpha".into() } else { "Beta".into() };
+            add_to_pool(&conn, &inv, "<xml/>", &format!("p{}.xml", i)).unwrap();
+        }
+        let conn2 = &conn;
+        let first_id: i64 = conn2.query_row("SELECT id FROM eta_invoices WHERE invoice_id='INV-P0'", [], |r| r.get(0)).unwrap();
+        mark_invoice_used(conn2, first_id, 1, "DOC-1").unwrap();
+        let page = list_pool_summary_page(conn2, &PoolPageQuery {
+            search: "".into(), tab: "all".into(), seller: "all".into(), currency: "all".into(),
+            date_from: "".into(), date_to: "".into(), doc_filter: "all".into(), offset: 0, limit: 2,
+        }).unwrap();
+        assert_eq!(page.base_total, 5);
+        assert_eq!(page.total, 5);
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.has_more);
+        assert_eq!(page.unclaimed, 4);
+        assert_eq!(page.claimed, 1);
+        assert_eq!(page.status_counts.valid, 5);
+        let page2 = list_pool_summary_page(conn2, &PoolPageQuery {
+            search: "alpha".into(), tab: "all".into(), seller: "111".into(), currency: "EGP".into(),
+            date_from: "".into(), date_to: "".into(), doc_filter: "all".into(), offset: 0, limit: 10,
+        }).unwrap();
+        assert_eq!(page2.total, 3);
+        assert_eq!(page2.base_total, 3);
+        let claimed = list_pool_summary_page(conn2, &PoolPageQuery {
+            search: "".into(), tab: "claimed".into(), seller: "all".into(), currency: "all".into(),
+            date_from: "".into(), date_to: "".into(), doc_filter: "Valid".into(), offset: 0, limit: 10,
+        }).unwrap();
+        assert_eq!(claimed.total, 1);
+        assert_eq!(claimed.rows[0].invoice_id, "INV-P0");
+    }
+
+    #[test]
+    fn batch_remote_sync_applies_compact_rows_transactionally() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let base = PoolInvoice {
+            id: 0,
+            invoice_id: "INV-R1".into(),
+            uuid: "42345678-1234-1234-1234-123456789012".into(),
+            seller_tax_id: "333".into(),
+            seller_name: "Remote".into(),
+            buyer_tax_id: "444".into(),
+            buyer_name: "Buyer".into(),
+            issue_date: "2026-08-02".into(),
+            currency: "USD".into(),
+            net_amount: 10.0,
+            total_vat: 1.4,
+            total_wht: 0.0,
+            grand_total: 11.4,
+            exchange_rate: 50.0,
+            doc_kind: "I".into(),
+            references_json: "[]".into(),
+            credit_target_uuid: None,
+            lines_json: "[]".into(),
+            raw_xml: "".into(),
+            file_name: "r1.xml".into(),
+            doc_status: "Valid".into(),
+            status: "available".into(),
+            used_by_snapshot_id: None,
+            used_by_label: "".into(),
+            delete_requested_at: None,
+            delete_requested_by: "".into(),
+            created_at: "2026-08-02 10:00:00".into(),
+        };
+        let mut second = base.clone();
+        second.invoice_id = "INV-R2".into();
+        second.uuid = "52345678-1234-1234-1234-123456789012".into();
+        let n = sync_pool_from_remote_batch(&conn, &[base, second]).unwrap();
+        assert_eq!(n, 2);
+        let (rate, kind): (f64, String) = conn.query_row(
+            "SELECT exchange_rate, doc_kind FROM eta_invoices WHERE invoice_id='INV-R1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(rate, 50.0);
+        assert_eq!(kind, "I");
+        assert_eq!(list_pool_summary(&conn).unwrap().len(), 2);
     }
 
     #[test]

@@ -307,6 +307,10 @@ export interface PoolInvoiceRow {
   created_at: string;
   /** Manual credit-note target (added by supabase/credit_note_target.sql). */
   credit_target_uuid?: string | null;
+  /** Compact local derived fields (added by supabase/pool_compact_rows.sql). */
+  exchange_rate?: number;
+  doc_kind?: string;
+  references_json?: string;
 }
 
 // The doc_status column was added later than the base table; until the project
@@ -338,15 +342,39 @@ async function ensureCreditTargetColumn(): Promise<boolean> {
   return cloudHasCreditTarget;
 }
 
+// Compact pool columns let the cloud hold the extracted document fields
+// without shipping raw_xml for every invoice. Additive migration: older
+// projects keep the legacy full-XML path until pool_compact_rows.sql is run.
+let cloudHasCompactPool = true;
+let compactPoolChecked = false;
+
+function isMissingCompactPoolError(e: any): boolean {
+  const msg = String((e && (e.message ?? e)) || "");
+  return /(exchange_rate|doc_kind|references_json)/i.test(msg);
+}
+
+export async function ensureCompactPoolColumns(): Promise<boolean> {
+  if (compactPoolChecked) return cloudHasCompactPool;
+  const { error } = await supabase
+    .from("pool_invoices")
+    .select("exchange_rate, doc_kind, references_json")
+    .limit(1);
+  if (error && isMissingCompactPoolError(error)) cloudHasCompactPool = false;
+  compactPoolChecked = true;
+  return cloudHasCompactPool;
+}
+
 function poolSelect(colsBase: string): string {
   const withDoc = cloudHasDocStatus ? `${colsBase}, doc_status` : colsBase;
-  return cloudHasCreditTarget ? `${withDoc}, credit_target_uuid` : withDoc;
+  const withCredit = cloudHasCreditTarget ? `${withDoc}, credit_target_uuid` : withDoc;
+  return cloudHasCompactPool ? `${withCredit}, exchange_rate, doc_kind, references_json` : withCredit;
 }
 
 export async function listPoolRemote(): Promise<PoolInvoiceRow[]> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
   await ensureCreditTargetColumn();
+  await ensureCompactPoolColumns();
   const COLS = "id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, raw_xml, file_name, status, used_by_label, delete_requested_at, delete_requested_by";
   const build = (from: number, to: number) =>
     supabase
@@ -382,8 +410,9 @@ export async function listPoolRemoteByIds(uuids: string[]): Promise<PoolInvoiceR
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
   await ensureCreditTargetColumn();
+  await ensureCompactPoolColumns();
   if (uuids.length === 0) return [];
-  const PAGE = 50;
+  const PAGE = 150;
   const all: PoolInvoiceRow[] = [];
   const COLS = "id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, file_name, status, used_by_label, delete_requested_at, delete_requested_by, created_at";
   for (let i = 0; i < uuids.length; i += PAGE) {
@@ -419,6 +448,7 @@ export async function listPoolRemoteMeta(): Promise<{
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
   await ensureCreditTargetColumn();
+  await ensureCompactPoolColumns();
   const COLS = "uuid, invoice_id, seller_tax_id, status, used_by_label, delete_requested_at, delete_requested_by";
   const build = (from: number, to: number) =>
     supabase
@@ -444,57 +474,148 @@ export async function listPoolRemoteMeta(): Promise<{
         }
         return data;
       });
-  return fetchAllPooled(build, 500);
+  return fetchAllPooled(build, 1000);
 }
 
-export async function upsertPoolInvoicesRemote(rows: PoolInvoiceRow[]): Promise<void> {
+export async function upsertPoolInvoicesRemote(
+  rows: PoolInvoiceRow[],
+  opts?: { onProgress?: (done: number, total: number) => void },
+): Promise<void> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
   await ensureCreditTargetColumn();
+  await ensureCompactPoolColumns();
   if (rows.length === 0) return;
-  const upserts = rows.map((r) => ({
-    invoice_id: r.invoice_id,
-    uuid: r.uuid || "",
-    seller_tax_id: r.seller_tax_id || "",
-    seller_name: r.seller_name || "",
-    buyer_tax_id: r.buyer_tax_id || "",
-    buyer_name: r.buyer_name || "",
-    issue_date: r.issue_date || "",
-    currency: r.currency || "",
-    net_amount: r.net_amount || 0,
-    total_vat: r.total_vat || 0,
-    total_wht: r.total_wht || 0,
-    grand_total: r.grand_total || 0,
-    lines_json: r.lines_json || "[]",
-    raw_xml: r.raw_xml || "",
-    file_name: r.file_name || "",
-    doc_status: r.doc_status || "Valid",
-    status: r.status || "available",
-    used_by_label: r.used_by_label || "",
-    ...(cloudHasCreditTarget ? { credit_target_uuid: r.credit_target_uuid || "" } : {}),
-  }));
-  // Chunk the upload: a single request carrying every invoice (with full
-  // raw_xml) can exceed Supabase's request body limit and fail wholesale,
-  // which previously left the cloud copy missing whichever device had more
-  // invoices. Batches of ~20 keep each request well under the limit and let
-  // partial failures be retried independently.
-  const PAGE = 20;
-  for (let i = 0; i < upserts.length; i += PAGE) {
-    const chunk = upserts.slice(i, i + PAGE);
+  const compact = cloudHasCompactPool;
+  const upserts = rows.map((r) => {
+    const base: Record<string, any> = {
+      invoice_id: r.invoice_id,
+      uuid: r.uuid || "",
+      seller_tax_id: r.seller_tax_id || "",
+      seller_name: r.seller_name || "",
+      buyer_tax_id: r.buyer_tax_id || "",
+      buyer_name: r.buyer_name || "",
+      issue_date: r.issue_date || "",
+      currency: r.currency || "",
+      net_amount: r.net_amount || 0,
+      total_vat: r.total_vat || 0,
+      total_wht: r.total_wht || 0,
+      grand_total: r.grand_total || 0,
+      lines_json: r.lines_json || "[]",
+      file_name: r.file_name || "",
+      // Claim/delete state is intentionally omitted: uploads must never
+      // overwrite another device's claim or an admin tombstone. Claims are
+      // pushed separately with conditional updates.
+    };
+    if (compact) {
+      base.exchange_rate = r.exchange_rate || 0;
+      base.doc_kind = r.doc_kind || "I";
+      base.references_json = r.references_json || "[]";
+    } else {
+      base.raw_xml = r.raw_xml || "";
+    }
+    if (cloudHasDocStatus) base.doc_status = r.doc_status || "Valid";
+    // Include empty strings from rows that actually carry the local column so
+    // clearing a manual target propagates; omit only when the property is
+    // absent (older schema / partial row).
+    if (cloudHasCreditTarget && typeof r.credit_target_uuid === "string") {
+      base.credit_target_uuid = r.credit_target_uuid;
+    }
+    return base;
+  });
+
+  // Group rows into byte-bounded batches. Compact rows are ~1-2 KB each, while
+  // legacy raw_xml rows can be tens of KB, so a fixed row count would either
+  // exceed the request body limit or make hundreds of tiny requests.
+  const MAX_BATCH_BYTES = 550_000;
+  const MAX_BATCH_ROWS = compact ? 250 : 40;
+  const batches: Record<string, any>[][] = [];
+  let current: Record<string, any>[] = [];
+  let currentBytes = 2;
+  for (const row of upserts) {
+    const rowBytes = JSON.stringify(row).length + 1;
+    if (current.length > 0 && (current.length >= MAX_BATCH_ROWS || currentBytes + rowBytes > MAX_BATCH_BYTES)) {
+      batches.push(current);
+      current = [];
+      currentBytes = 2;
+    }
+    current.push(row);
+    currentBytes += rowBytes;
+  }
+  if (current.length > 0) batches.push(current);
+
+  const stripDocStatus = (chunk: Record<string, any>[]) =>
+    chunk.map(({ doc_status: _drop, ...rest }) => rest);
+
+  const uploadBatch = async (chunk: Record<string, any>[]): Promise<void> => {
+    let lastError: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((res) => setTimeout(res, 300 * attempt));
+      let payload = chunk;
+      if (!cloudHasDocStatus) payload = stripDocStatus(chunk);
+      let { error } = await supabase.from("pool_invoices").upsert(payload, { onConflict: "uuid" });
+      if (error && cloudHasDocStatus && isMissingDocStatusError(error)) {
+        cloudHasDocStatus = false;
+        payload = stripDocStatus(chunk);
+        const retry = await supabase.from("pool_invoices").upsert(payload, { onConflict: "uuid" });
+        error = retry.error;
+      }
+      if (!error) {
+        // Re-uploading a locally imported invoice revives a cloud tombstone for
+        // that uuid in one batched update instead of one request per invoice.
+        const uuids = payload.map((r) => r.uuid).filter(Boolean);
+        if (uuids.length > 0) {
+          try { await clearPoolDeletedByUuidsRemote(uuids); } catch { /* best effort */ }
+        }
+        return;
+      }
+      lastError = error;
+      // Schema errors won't succeed on retry; surface immediately.
+      if (isMissingDocStatusError(error) || isMissingCompactPoolError(error)) break;
+    }
+    throw lastError;
+  };
+
+  // Limited concurrency keeps 20k uploads moving without overwhelming a mobile
+  // connection or hitting Supabase's per-minute API rate limit.
+  const CONCURRENCY = 4;
+  let next = 0;
+  let done = 0;
+  let firstError: any = null;
+  const worker = async () => {
+    while (true) {
+      if (firstError) return;
+      const i = next++;
+      if (i >= batches.length) return;
+      try {
+        await uploadBatch(batches[i]);
+      } catch (e) {
+        if (!firstError) firstError = e;
+        return;
+      }
+      done++;
+      try { opts?.onProgress?.(done, batches.length); } catch { /* ignore */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batches.length) }, () => worker()));
+  if (firstError) throw firstError;
+}
+
+/**
+ * Clear the admin-deleted tombstone for many uuids in a single request.
+ * Used by batched imports/sync; individual admin actions still clear by row.
+ */
+export async function clearPoolDeletedByUuidsRemote(uuids: string[]): Promise<void> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const clean = Array.from(new Set(uuids.map((u) => String(u || "").trim()).filter(Boolean)));
+  for (let i = 0; i < clean.length; i += 50) {
+    const chunk = clean.slice(i, i + 50);
     const { error } = await supabase
       .from("pool_invoices")
-      .upsert(chunk, { onConflict: "uuid" });
-    if (error && cloudHasDocStatus && isMissingDocStatusError(error)) {
-      // Cloud table predates the doc_status migration; strip and retry so
-      // validity stays a local-only signal until the column exists.
-      cloudHasDocStatus = false;
-      const stripped = chunk.map(({ doc_status: _drop, ...rest }) => rest);
-      const { error: retryError } = await supabase
-        .from("pool_invoices")
-        .upsert(stripped, { onConflict: "uuid" });
-      if (retryError) throw retryError;
-      continue;
-    }
+      .update({ delete_requested_at: null, delete_requested_by: null })
+      .in("uuid", chunk)
+      .eq("delete_requested_by", POOL_DELETED_MARKER);
     if (error) throw error;
   }
 }
