@@ -131,7 +131,10 @@ pub fn snapshot_summary(data_json: &str) -> Value {
                 let sid = if attached {
                     if seller_field.is_empty() { name_tax } else { Some(seller_field) }
                 } else {
-                    name_tax.or(if seller_field.is_empty() { None } else { Some(seller_field) })
+                    // Free-text rows: only the tax id written in the service
+                    // name is reliable; the hidden field was auto-guessed and
+                    // stale values routinely point at unrelated suppliers.
+                    name_tax
                 };
                 if let Some(sid) = sid {
                     add_unique(&mut tax_ids, sid);
@@ -2507,5 +2510,17 @@ mod snapshot_trash_tests {
             ]}"#,
         );
         assert_eq!(sum["tax_ids"], json!(["999999999"]));
+    }
+
+    #[test]
+    fn unattached_entry_ignores_stale_seller_field() {
+        // Free-text rows carried an auto-guessed hidden seller that could point
+        // at an unrelated supplier; without a tax id in the name it is ignored.
+        let sum = snapshot_summary(
+            r#"{"doc_type":"import","import_entries":[
+                {"service_name":"A1 Transport fee Inv: 1","seller_tax_id":"562913122","amount":10}
+            ]}"#,
+        );
+        assert_eq!(sum["tax_ids"], json!([]));
     }
 }

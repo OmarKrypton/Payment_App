@@ -121,9 +121,6 @@ begin
         end if;
       else
         sid := public.snapshot_tax_id(public.snapshot_text(e->'service_name'));
-        if sid is null then
-          sid := nullif(btrim(public.snapshot_text(e->'seller_tax_id')), '');
-        end if;
       end if;
       if sid is not null and sid <> '' and not (tax_ids ? sid) then
         tax_ids := tax_ids || to_jsonb(sid);

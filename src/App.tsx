@@ -1218,7 +1218,7 @@ const buildSnapshotSummary = (input: any): SnapshotSummary => {
       // "TAX ID: …" in the service name must not re-attribute the line.
       const sid = (e.attached_invoice || e.attached_uuid)
         ? (String(e.seller_tax_id || "").trim() || extractTaxIdFromName(String(e.service_name || "")))
-        : (extractTaxIdFromName(String(e.service_name || "")) || String(e.seller_tax_id || "").trim());
+        : extractTaxIdFromName(String(e.service_name || ""));
       if (sid) addUnique(taxIds, String(sid).trim());
     }
   } else {
@@ -1440,14 +1440,19 @@ const poolRowForImportEntry = (e: any, pool: any[]): any | null => {
   if (!e) return null;
   const eu = String(e.attached_uuid || "").trim();
   if (eu) {
-    const byUuid = pool.find(p => String(p?.uuid || "").trim() === eu);
-    if (byUuid) return byUuid;
+    // A known UUID is exact identity. If the pool row is missing, never fall
+    // back to the invoice number: numbers like "1" repeat across suppliers and
+    // would attach this line to a completely different company.
+    return pool.find(p => String(p?.uuid || "").trim() === eu) || null;
   }
   const inv = String(e.attached_invoice || "").trim();
   if (!inv) return null;
   const candidates = pool.filter(p => String(p?.invoice_id || "").trim() === inv);
-  if (candidates.length === 0) {
-    if (!serviceNameContainsInvoice(e.service_name || "", inv)) return null;
+  if (candidates.length === 0) return null;
+  const nameTax = extractTaxIdFromName(e.service_name || "");
+  if (nameTax) {
+    const byName = candidates.find(p => String(p?.seller_tax_id || "").trim() === nameTax);
+    if (byName) return byName;
   }
   const es = String(e.seller_tax_id || "").trim();
   if (es) {
@@ -1462,14 +1467,18 @@ const resolveImportEntrySeller = (e: any, pool: any[]): string => {
   if (!e) return "";
   const attached = !!(e.attached_invoice || e.attached_uuid);
   const field = String(e.seller_tax_id || "").trim();
-  if (attached) {
-    const row = poolRowForImportEntry(e, pool);
-    const fromPool = String(row?.seller_tax_id || "").trim();
-    if (fromPool) return fromPool;
-    if (field) return field;
-    return extractTaxIdFromName(e.service_name || "");
+  const nameTax = extractTaxIdFromName(e.service_name || "");
+  if (!attached) {
+    // Free-text rows: only the tax id the user actually wrote is trustworthy.
+    // The hidden field on old free-text rows was auto-guessed from invoice
+    // number substrings (e.g. "1") and is routinely wrong.
+    return nameTax;
   }
-  return String(extractTaxIdFromName(e.service_name || "") || field).trim();
+  const row = poolRowForImportEntry(e, pool);
+  const fromPool = String(row?.seller_tax_id || "").trim();
+  if (fromPool) return fromPool;
+  if (nameTax) return nameTax;
+  return field;
 };
 
 // The seller tax id an import entry belongs to (explicit, or embedded in the name).
@@ -5775,6 +5784,12 @@ function App() {
             delete cleared.attached_uuid;
             return cleared;
           }
+          // Repair a stale hidden seller with the claimed invoice's real one.
+          const poolSeller = String(row.seller_tax_id || "").trim();
+          if (poolSeller && String(e.seller_tax_id || "").trim() !== poolSeller) {
+            changed = true;
+            return { ...e, seller_tax_id: poolSeller };
+          }
           return e;
         }
         if (!e.service_name) return e;
@@ -8170,7 +8185,7 @@ function App() {
             // "TAX ID: …" in the service name must not re-attribute the line.
             const tax = (e.attached_invoice || e.attached_uuid)
               ? (String(e.seller_tax_id || "").trim() || extractTaxIdFromName(e.service_name))
-              : (extractTaxIdFromName(e.service_name) || String(e.seller_tax_id || "").trim());
+              : extractTaxIdFromName(e.service_name);
             if (tax) taxSet.add(tax);
           });
         } else {
