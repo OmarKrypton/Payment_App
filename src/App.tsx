@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useMemo, useRef, memo, type Dispatch,
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -198,6 +199,85 @@ const EMPTY_CALC: CalcResult = {
   import_total_vat: 0, import_total_wht: 0,
   import_grand_total: 0, import_grand_net: 0,
   import_temp_labour: 0,
+};
+
+type DocStatus = "draft" | "saved";
+type SnapshotTarget = { id: number; label: string; remote: boolean };
+interface DocSession {
+  target?: SnapshotTarget | null;
+  docStatus?: DocStatus;
+  savedForm?: FormData | null;
+  draftNo?: number | null;
+}
+type SaveSnapshotOptions = { silent?: boolean; auto?: boolean };
+
+// Recursive JSON equality (independent of object key order) used to restore the
+// saved/draft state after a restart without falsely treating a saved document
+// as dirty because serialization reordered fields.
+const deepEqualJson = (a: any, b: any): boolean => {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => deepEqualJson(v, b[i]));
+  }
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  return ak.every(k => Object.prototype.hasOwnProperty.call(b, k) && deepEqualJson(a[k], b[k]));
+};
+
+// Whether the form holds an actual document worth auto-saving. A brand-new
+// session opens with default zero rows and must never create empty snapshots.
+const hasDocumentContent = (doc: any): boolean => {
+  if (!doc) return false;
+  const txt = (v: any) => String(v ?? "").trim();
+  const num = (v: any) => {
+    const s = String(v ?? "").replace(/,/g, "").trim();
+    if (!s) return false;
+    const n = parseFloat(s);
+    return Number.isFinite(n) ? n !== 0 : false;
+  };
+  if (txt(doc.doc_serial)) return true;
+  if ((doc.seller_tax_ids || []).some((x: any) => txt(x))) return true;
+  if (txt(doc.buyer_tax_id) || txt(doc.seller_tax_id)) return true;
+  if ([doc.final_decision, doc.auditor, doc.audit_notes, doc.conditional_reason, doc.reject_reason,
+       doc.remainder_of, doc.paid_at, doc.paid_by, doc.bank_ref, doc.payment_exchange_rate]
+      .some(txt)) return true;
+  if (doc.paid) return true;
+  if (txt(doc.doc_currency) && txt(doc.doc_currency) !== "EGP") return true;
+  if ([
+    "val_1A","val_1B","val_1C","val_1D","val_2A","val_2B","val_2C",
+    "val_4A","val_4B","val_4C","val_5A","val_5B","val_5C",
+    "val_6A","val_6B","val_6C","val_8A","val_12A",
+    "val_7A","val_10A","val_11A","val_11B",
+    "import_commercial_amount","import_cost_1","import_cost_2","import_cost_3",
+    "import_commercial_rate",
+  ].some((k) => num(doc[k]))) return true;
+  if ([
+    "val_1D_reduces_vat","check_cover","check_invoices","check_company_name","check_wht_cert",
+    "check_sad","check_import_invoice","check_bill_lading","check_packing_list","check_cert_origin",
+    "check_nafeza","check_form_4_6","vat_manual","wht_manual","oth_manual","soc_manual","wht_manual_amount",
+  ].some((k) => !!doc[k])) return true;
+  if (doc.checklist && Object.values(doc.checklist).some((v: any) => txt(v?.s) || txt(v?.n))) return true;
+  if ((doc.invoices || []).some((inv: any) => inv && (
+    txt(inv.seller_tax_id) || num(inv.amount) || num(inv.vat) || num(inv.wht) ||
+    txt(inv.company_name) || txt(inv.description) || txt(inv.attached_invoice) || txt(inv.attached_uuid) ||
+    num(inv.exchange_rate) || (txt(inv.currency) && txt(inv.currency) !== "EGP") ||
+    (txt(inv.invoice_no) && !/^Invoice-\d+$/.test(txt(inv.invoice_no)))
+  ))) return true;
+  if ((doc.import_entries || []).some((e: any) => e && (
+    txt(e.provider_code) || txt(e.service_name) || num(e.amount) || num(e.rate) ||
+    e.free_wht || e.temp_labour || txt(e.attached_invoice) || txt(e.attached_uuid) ||
+    txt(e.seller_tax_id) || txt(e.company_name) || (txt(e.currency) && txt(e.currency) !== "EGP")
+  ))) return true;
+  if ((doc.import_costs || []).some((c: any) => c && (
+    num(c.amount) || (txt(c.name) && !["Foreign Cost","Domestic Cost","Nafeza Paper"].includes(txt(c.name)))
+  ))) return true;
+  for (const key of ["vat_rows","wht_rows","oth_rows","soc_rows"]) {
+    if ((doc[key] || []).some((r: any) => r && (num(r.amount) || (txt(r.rate) && parseFloat(txt(r.rate)) !== 0)))) return true;
+  }
+  return false;
 };
 
 const fmt = (v: number) => `EGP ${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -2122,7 +2202,12 @@ function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const t = useCallback((zh: string, en: string) => lang === "zh" ? zh : en, [lang]);
   const formRef = useRef<FormData>(DEFAULT_FORM);
-  const [draftNo, setDraftNo] = useState<number | null>(null);
+  const [draftNo, setDraftNoState] = useState<number | null>(null);
+  const draftNoRef = useRef<number | null>(null);
+  const setDraftNo = useCallback((n: number | null) => {
+    draftNoRef.current = n;
+    setDraftNoState(n);
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try { return localStorage.getItem("sidebar_collapsed") === "1"; } catch { return false; }
   });
@@ -2193,6 +2278,9 @@ function App() {
   const [authUser, setAuthUser] = useState<string | null>(null); // email of logged-in user
   const [authUserId, setAuthUserId] = useState<string | null>(null); // uuid for ownership checks
   const [synced, setSynced] = useState(false);
+  const authUserRef = useRef<string | null>(null);
+  authUserRef.current = authUser;
+  const [authReady, setAuthReady] = useState(false);
   const [rateVisible, setRateVisible] = useState(true);
   const [historyFilter, setHistoryFilter] = useState<"all" | "bank" | "import">("all");
   const [historyStatusFilter, setHistoryStatusFilter] = useState<"all" | "approve" | "conditional" | "reject" | "pending">("all");
@@ -2251,14 +2339,34 @@ function App() {
   const [poolVisible, setPoolVisible] = useState(150);
   const [poolImportProgress, setPoolImportProgress] = useState<{ processed: number; total: number; file: string } | null>(null);
   const [resultSearch, setResultSearch] = useState("");
-  const [overwriteTarget, setOverwriteTarget] = useState<{ id: number; label: string; remote: boolean } | null>(null);
+  const [overwriteTarget, setOverwriteTargetState] = useState<SnapshotTarget | null>(null);
+  const overwriteTargetRef = useRef<SnapshotTarget | null>(null);
+  const setOverwriteTarget = useCallback((target: SnapshotTarget | null) => {
+    overwriteTargetRef.current = target;
+    setOverwriteTargetState(target);
+  }, []);
   // "Saved" means persisted to history — not merely having a serial typed.
   // savedFormRef holds the form object as last saved/loaded/newed; every edit
   // replaces formRef.current with a new object, so reference equality is a
   // cheap dirty check (no JSON.stringify on every render).
   const savedFormRef = useRef<FormData | null>(null);
-  const [docStatus, setDocStatus] = useState<"draft" | "saved">("draft");
+  const [docStatus, setDocStatusState] = useState<"draft" | "saved">("draft");
+  const docStatusRef = useRef<DocStatus>("draft");
+  const setDocStatus = useCallback((status: DocStatus) => {
+    docStatusRef.current = status;
+    setDocStatusState(status);
+  }, []);
+  const [savingOps, setSavingOps] = useState(0);
+  const [saveRevision, setSaveRevision] = useState(0);
+  const saveSnapshotRef = useRef<(opts?: SaveSnapshotOptions) => Promise<boolean>>(async () => false);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastSaveErrorRef = useRef("");
+  const closingRef = useRef(false);
+  const destroyingRef = useRef(false);
+  const handleCloseRequestRef = useRef<(event: any) => Promise<void>>(async () => {});
   const [pendingAction, setPendingAction] = useState<{ run: () => void } | null>(null);
+  const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: number; remote: boolean; label: string; approve: boolean; request: boolean } | null>(null);
   const requestSnapshotDelete = (h: any) => setDeleteConfirm({
     id: h.id,
@@ -2275,11 +2383,13 @@ function App() {
     request: false,
   });
   const isDocDirty = savedFormRef.current !== null && formRef.current !== savedFormRef.current;
-  const docPill = isDocDirty
-    ? { cls: "dirty", label: t("未保存", "Unsaved") }
-    : docStatus === "saved"
-      ? { cls: "saved", label: t("已保存", "Saved") }
-      : { cls: "draft", label: t("草稿", "Draft") };
+  const docPill = savingOps > 0
+    ? { cls: "saving", label: t("保存中…", "Saving…") }
+    : isDocDirty
+      ? { cls: "dirty", label: t("未保存", "Unsaved") }
+      : docStatus === "saved"
+        ? { cls: "saved", label: t("已保存", "Saved") }
+        : { cls: "draft", label: t("草稿", "Draft") };
   const guardUnsaved = (run: () => void) => {
     const dirty = savedFormRef.current !== null && formRef.current !== savedFormRef.current;
     if (!dirty) { run(); return; }
@@ -2359,6 +2469,53 @@ function App() {
     }, 300);
   }, []);
 
+  const persistSession = useCallback(async () => {
+    try {
+      await invoke("save_session", {
+        session: {
+          target: overwriteTargetRef.current,
+          docStatus: docStatusRef.current,
+          savedForm: savedFormRef.current,
+          draftNo: draftNoRef.current,
+        },
+      });
+    } catch (e) {
+      console.error("save_session failed", e);
+    }
+  }, []);
+
+  const flushConfigNow = useCallback(async () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    const d = formRef.current;
+    try {
+      const result = await invoke<CalcResult>("recalculate", { data: d });
+      setComputed(result);
+    } catch {}
+    try { await invoke("save_config", { data: d }); } catch {}
+  }, []);
+
+  // Switching the Bank/Import workspace must not dirty a saved document. Clean
+  // drafts may change type without leaving the Draft state; dirty drafts keep
+  // their Unsaved state while the type follows the workspace.
+  const switchDocType = useCallback((next: "bank" | "import") => {
+    setTab(next);
+    const current = formRef.current;
+    const dirty = savedFormRef.current !== null && current !== savedFormRef.current;
+    if (!dirty && docStatusRef.current === "saved" && overwriteTargetRef.current) {
+      return;
+    }
+    if ((current.doc_type || "bank") === next) return;
+    formRef.current = { ...current, doc_type: next };
+    if (docStatusRef.current === "draft" && !dirty) {
+      savedFormRef.current = formRef.current;
+    }
+    queueFlush();
+    if (docStatusRef.current === "draft") void persistSession();
+  }, [queueFlush, persistSession]);
+
   const updateField = useCallback((key: keyof FormData, value: any) => {
     formRef.current = { ...formRef.current, [key]: value };
     queueFlush();
@@ -2421,18 +2578,44 @@ function App() {
     return () => { cancelled = true; };
   }, []);
 
-  // Init: load local config and restore Supabase session
+  // Init: restore the last open document (including its Saved/Draft state and
+  // snapshot target), then restore the Supabase session. Autosave waits for
+  // `authReady` so a cloud document is never written through a local id before
+  // the session has been restored.
   useEffect(() => {
     (async () => {
+      let cfg: FormData = withNormalizedImportEntries(DEFAULT_FORM);
       try {
-        const cfg = withNormalizedImportEntries(await invoke<FormData>("load_config"));
-        formRef.current = cfg;
-        savedFormRef.current = cfg;
-        setTab(cfg.doc_type === "import" ? "import" : "bank");
-        recalc(cfg);
+        cfg = withNormalizedImportEntries(await invoke<FormData>("load_config"));
       } catch (e) {
         console.error("load_config failed", e);
       }
+      formRef.current = cfg;
+      let saved: DocSession | null = null;
+      try {
+        const raw = await invoke<any>("load_session");
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) saved = raw as DocSession;
+      } catch (e) {
+        console.error("load_session failed", e);
+      }
+      const savedBaseline = saved?.savedForm ? withNormalizedImportEntries(saved.savedForm) : null;
+      const same = savedBaseline ? deepEqualJson(cfg, savedBaseline) : false;
+      const validTarget = !!saved?.target && typeof saved.target.id === "number";
+      if (saved?.docStatus === "saved" && validTarget && savedBaseline) {
+        // Same content as the last save => clean Saved document; if the config
+        // has unsaved edits, keep the saved baseline so it opens as Unsaved but
+        // still targets the same snapshot (autosave/close update it in place).
+        savedFormRef.current = same ? cfg : savedBaseline;
+        setOverwriteTarget(saved.target!);
+        setDocStatus("saved");
+      } else {
+        savedFormRef.current = same ? cfg : (savedBaseline ?? cfg);
+        setOverwriteTarget(null);
+        setDocStatus("draft");
+      }
+      setDraftNo(saved?.draftNo ?? cfg.draft_no ?? null);
+      setTab(cfg.doc_type === "import" ? "import" : "bank");
+      void recalc(cfg);
       // Restore Supabase session
       try {
         const session = await getSession();
@@ -2443,6 +2626,7 @@ function App() {
           setSynced(true);
         }
       } catch {}
+      setAuthReady(true);
     })();
   }, []);
 
@@ -2507,14 +2691,20 @@ function App() {
     const unlisten = listen<FormData>("import-complete", (event) => {
       const parsed = withNormalizedImportEntries(event.payload);
       formRef.current = parsed;
+      setOverwriteTarget(null);
+      // A fresh OCR import is a brand-new draft; baseline it against an empty
+      // form so its content is treated as an unsaved edit ready for autosave.
+      savedFormRef.current = { ...EMPTY_FORM };
+      setDraftNo(parsed?.draft_no ?? null);
       setDocStatus("draft");
-      recalc(parsed);
-      saveConfig();
+      void recalc(parsed);
+      void saveConfig();
+      void persistSession();
       hideOverlay();
       showAlert(t("PDF上传成功", "PDF uploaded successfully"));
     });
     return () => { unlisten.then(f => f()); };
-  }, [recalc, t, saveConfig, hideOverlay]);
+  }, [recalc, t, saveConfig, hideOverlay, persistSession, setDraftNo, setOverwriteTarget, setDocStatus]);
 
   // Listen for background import error
   useEffect(() => {
@@ -5089,11 +5279,13 @@ function App() {
     setShowEtaResult(false);
     setResultSearch("");
     setOverwriteTarget(null);
+    setDraftNo(null);
     await recalc(formRef.current);
     savedFormRef.current = formRef.current;
     setDocStatus("draft");
+    await persistSession();
     try { await invoke("save_config", { data: formRef.current }); } catch {}
-  }, [recalc]);
+  }, [recalc, persistSession, setDraftNo, setOverwriteTarget, setDocStatus]);
   // Sidebar "New": warn if the current document has unsaved changes.
   const newSession = () => guardUnsaved(() => { void newSessionNow(); });
 
@@ -5337,7 +5529,18 @@ function App() {
     return () => { if (serialCheckTimer.current) clearTimeout(serialCheckTimer.current); };
   }, [data.doc_serial]);
 
-  const saveSnapshot = async (): Promise<boolean> => {
+  const saveSnapshotImpl = async (opts?: SaveSnapshotOptions): Promise<boolean> => {
+    const silent = !!opts?.silent;
+    const fail = (message: string): false => {
+      lastSaveErrorRef.current = message;
+      if (!silent) showAlert(message);
+      return false;
+    };
+    // Latest form at the start of the save. Any edits typed while the network
+    // request is in flight leave formRef.current pointing at a newer object,
+    // so marking this captured baseline as saved keeps those edits Unsaved.
+    let data = formRef.current;
+    const auth = authUserRef.current;
     // Tax IDs are Egyptian nine-digit identifiers. Inputs normalise to digits,
     // but legacy/imported values can still be truncated or over-long; refuse to
     // persist them so they cannot create phantom suppliers or pool mismatches.
@@ -5363,33 +5566,31 @@ function App() {
     }
     const badTaxId = taxIdChecks.find(([, value]) => !isNineDigitTaxId(value));
     if (badTaxId) {
-      showAlert(`${t("税号必须正好是 9 位数字", "TAX ID must be exactly 9 digits")}: ${badTaxId[0]} (${badTaxId[1]})`);
-      return false;
+      return fail(`${t("税号必须正好是 9 位数字", "TAX ID must be exactly 9 digits")}: ${badTaxId[0]} (${badTaxId[1]})`);
     }
-    if (overwriteTarget) {
+    const target = overwriteTargetRef.current;
+    if (target) {
       // Saving a loaded snapshot updates it in place (Load no longer needs a
       // separate "Overwrite" action). The label follows the serial when one is
       // set, but a serial already used by a *different* snapshot is rejected.
-      const target = overwriteTarget;
-      if (target.remote && !authUser) {
-        showAlert(t(
+      if (target.remote && !auth) {
+        return fail(t(
           "会话已失效，无法保存云端快照。请重新登录后再保存。",
           "Your session has expired, so the cloud snapshot cannot be saved. Please sign in again."
         ));
-        return false;
       }
       const newLabel = (data.doc_serial || "").trim() || target.label;
       const dupMsg = t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate");
       if (newLabel) {
-        if (target.remote && authUser) {
+        if (target.remote && auth) {
           try {
             const remoteRows = await listSnapshotsRemote(newLabel);
-            if (remoteRows.some(r => r.label === newLabel && r.id !== target.id)) { showAlert(dupMsg); return false; }
+            if (remoteRows.some(r => r.label === newLabel && r.id !== target.id)) return fail(dupMsg);
           } catch (e) { console.error("Supabase serial check failed", e); }
         } else {
           try {
             const local = await invoke<HistoryEntry[]>("list_history", { search: newLabel });
-            if (local.some(h => h.label === newLabel && h.id !== target.id)) { showAlert(dupMsg); return false; }
+            if (local.some(h => h.label === newLabel && h.id !== target.id)) return fail(dupMsg);
           } catch {}
         }
       }
@@ -5400,56 +5601,58 @@ function App() {
         final_decision: data.final_decision || "",
         conditional_reason: data.final_decision === "conditional" ? (data.conditional_reason || "") : "",
         reject_reason: data.final_decision === "reject" ? (data.reject_reason || "") : "",
-        auditor: data.auditor || authUser || "",
+        auditor: data.auditor || auth || "",
         audited_at: data.final_decision ? (data.audited_at || new Date().toISOString()) : "",
       };
-      if (!formRef.current.audited_at && saveData.audited_at) {
-        formRef.current = { ...formRef.current, audited_at: saveData.audited_at };
+      let savedBaseline: FormData = data;
+      if (!data.audited_at && saveData.audited_at) {
+        savedBaseline = { ...data, audited_at: saveData.audited_at };
+        if (formRef.current === data) formRef.current = savedBaseline;
       }
       const dataJson = JSON.stringify(saveData);
-      if (target.remote && authUser) {
+      if (target.remote && auth) {
         try {
           await updateSnapshotRemote(target.id, newLabel, "", dataJson);
           setSynced(true);
-          showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
+          if (!silent) showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
         } catch (e: any) {
-          showAlert(`${t("保存失败", "Save failed")}: ${e.message || e}`);
-          return false;
+          return fail(`${t("保存失败", "Save failed")}: ${e.message || e}`);
         }
       } else {
         try {
           await invoke("update_history", { id: target.id, label: newLabel, notes: "", dataJson });
-          showAlert(`${t("已保存", "Saved")} (${newLabel})`);
+          if (!silent) showAlert(`${t("已保存", "Saved")} (${newLabel})`);
         } catch (e: any) {
-          showAlert(`${t("保存失败", "Save failed")}: ${e.message || e}`);
-          return false;
+          return fail(`${t("保存失败", "Save failed")}: ${e.message || e}`);
         }
       }
       // Keep the snapshot as the save target, so further edits also save in place.
       // Refresh the label too: a serial edit must not be reverted by a later
       // metadata-only update (e.g. the Paid/Unpaid toggle).
       setOverwriteTarget({ ...target, label: newLabel });
-      await loadHistoryList(historySearch);
-      await loadSavedDocsIndex();
-      savedFormRef.current = formRef.current;
+      savedFormRef.current = savedBaseline;
       setDocStatus("saved");
+      lastSaveErrorRef.current = "";
+      await persistSession();
+      try { await invoke("save_config", { data: formRef.current }); } catch {}
+      if (!opts?.auto) {
+        try { await loadHistoryList(historySearch); await loadSavedDocsIndex(); } catch (e) { console.error("refresh history after save failed", e); }
+      }
       return true;
     }
     let serial = data.doc_serial;
     if (!serial && !data.draft_no) {
       await assignDraftNo();
-      serial = "";
+      data = formRef.current;
+      serial = data.doc_serial;
     }
-    const draftNumber = formRef.current?.draft_no ?? draftNo;
+    const draftNumber = formRef.current?.draft_no ?? draftNoRef.current;
     if (serial) {
       // Check for duplicate serial number in Supabase
-      if (authUser) {
+      if (auth) {
         try {
           const remoteRows = await listSnapshotsRemote(serial);
-          if (remoteRows.some(r => r.label === serial)) {
-            showAlert(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
-            return false;
-          }
+          if (remoteRows.some(r => r.label === serial)) return fail(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
         } catch (e) {
           console.error("Supabase serial check failed", e);
         }
@@ -5457,61 +5660,61 @@ function App() {
       // Also check local SQLite
       try {
         const localExists = await invoke<boolean>("check_serial_exists", { serial });
-        if (localExists) {
-          showAlert(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
-          return false;
-        }
+        if (localExists) return fail(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
       } catch {}
     }
     const label = serial || draftLabel(draftNumber);
     const saveData = {
       ...data,
       draft_no: draftNumber,
-      auditor: data.auditor || authUser || "",
+      auditor: data.auditor || auth || "",
       audited_at: data.final_decision ? (data.audited_at || new Date().toISOString()) : "",
     };
-    if (!formRef.current.audited_at && saveData.audited_at) {
-      formRef.current = { ...formRef.current, audited_at: saveData.audited_at };
+    let savedBaseline: FormData = data;
+    if (!data.audited_at && saveData.audited_at) {
+      savedBaseline = { ...data, audited_at: saveData.audited_at };
+      if (formRef.current === data) formRef.current = savedBaseline;
     }
     // Enforce settlement rules for remainder docs: the parent document carries
     // all VAT/WHT/temp-labour/other deductions for the whole settlement, so
     // this one must not apply them a second time.
     if (saveData.remainder_of === label) {
-      showAlert(t("不能将文档链接为自身的剩余部分", "Cannot link a document as a remainder of itself"));
+      if (!silent) showAlert(t("不能将文档链接为自身的剩余部分", "Cannot link a document as a remainder of itself"));
       saveData.remainder_of = "";
     }
     const dataJson = JSON.stringify(saveData);
     let saved = false;
     let savedId: number | null = null;
     let savedRemote = false;
-    if (authUser) {
+    let saveError = "";
+    if (auth) {
       try {
         savedId = await saveSnapshotRemote(label, "", dataJson);
         savedRemote = true;
         setSynced(true);
-        loadSavedDocsIndex();
-        showAlert(`${t("快照已保存并同步", "Snapshot saved & synced")} (${label})`);
+        if (!silent) showAlert(`${t("快照已保存并同步", "Snapshot saved & synced")} (${label})`);
         saved = true;
       } catch (e: any) {
         console.error("saveSnapshotRemote failed", e);
+        saveError = e?.message || String(e);
         try {
           savedId = await invoke<number>("save_history", { label, notes: "", dataJson });
           setSynced(false);
-          loadSavedDocsIndex();
-          showAlert(`${t("快照已保存(本地)", "Snapshot saved (local)")} (${label})`);
+          if (!silent) showAlert(`${t("快照已保存(本地)", "Snapshot saved (local)")} (${label})`);
           saved = true;
-        } catch (e2) {
+        } catch (e2: any) {
           console.error("save_history fallback failed", e2);
+          saveError = e2?.message || saveError;
         }
       }
     } else {
       try {
         savedId = await invoke<number>("save_history", { label, notes: "", dataJson });
-        loadSavedDocsIndex();
-        showAlert(`${t("快照已保存", "Snapshot saved")} (${label})`);
+        if (!silent) showAlert(`${t("快照已保存", "Snapshot saved")} (${label})`);
         saved = true;
       } catch (e: any) {
         console.error("save_history failed", e);
+        saveError = e?.message || String(e);
       }
     }
     if (saved) {
@@ -5521,11 +5724,182 @@ function App() {
       if (savedId != null) {
         setOverwriteTarget({ id: savedId, label, remote: savedRemote });
       }
-      savedFormRef.current = formRef.current;
+      savedFormRef.current = savedBaseline;
       setDocStatus("saved");
+      lastSaveErrorRef.current = "";
+      await persistSession();
+      try { await invoke("save_config", { data: formRef.current }); } catch {}
+      if (!opts?.auto) {
+        try { await loadHistoryList(historySearch); } catch (e) { console.error("refresh history after create failed", e); }
+        try { await loadSavedDocsIndex(); } catch {}
+      } else {
+        void loadSavedDocsIndex();
+      }
+      return true;
     }
-    return saved;
+    return fail(`${t("保存失败", "Save failed")}${saveError ? `: ${saveError}` : ""}`);
   };
+
+  // Serialize saves so rapid clicks, autosave and window-close can never race
+  // into two concurrent new snapshots. Every caller gets the same queue order.
+  const saveSnapshot = (opts?: SaveSnapshotOptions): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      setSavingOps(n => n + 1);
+      try {
+        const ok = await saveSnapshotImpl(opts);
+        if (ok) setSaveRevision(r => r + 1);
+        return ok;
+      } finally {
+        setSavingOps(n => Math.max(0, n - 1));
+      }
+    };
+    const task = saveQueueRef.current.then(run, run);
+    saveQueueRef.current = task.then(() => undefined, () => undefined);
+    return task;
+  };
+  saveSnapshotRef.current = saveSnapshot;
+
+  // Autosave: a short debounce after the last edit. Only real edits to a
+  // meaningful document are saved; blank sessions stay blank Drafts. Remote
+  // documents wait for the session and never fall back to a local id.
+  const AUTOSAVE_DELAY_MS = 1500;
+  useEffect(() => {
+    if (!authReady) return;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    if (pendingAction || closeWarning) return;
+    const current = formRef.current;
+    const target = overwriteTargetRef.current;
+    const dirty = savedFormRef.current !== null && current !== savedFormRef.current;
+    if (!dirty) return;
+    if (!target && !hasDocumentContent(current)) return;
+    if (target?.remote && !authUser) return;
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      const latest = formRef.current;
+      const latestTarget = overwriteTargetRef.current;
+      const stillDirty = savedFormRef.current !== null && latest !== savedFormRef.current;
+      if (!stillDirty) return;
+      if (!latestTarget && !hasDocumentContent(latest)) return;
+      if (latestTarget?.remote && !authUserRef.current) return;
+      void saveSnapshotRef.current({ silent: true, auto: true });
+    }, AUTOSAVE_DELAY_MS);
+    return () => {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [data, docStatus, overwriteTarget, authReady, authUser, saveRevision, pendingAction, closeWarning]);
+
+  const handleCloseRequest = async (event: any): Promise<void> => {
+    if (destroyingRef.current) return;
+    if (closingRef.current) {
+      event.preventDefault();
+      return;
+    }
+    closingRef.current = true;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    try {
+      await flushConfigNow();
+      const current = formRef.current;
+      const target = overwriteTargetRef.current;
+      const dirty = savedFormRef.current !== null && current !== savedFormRef.current;
+      const needsSave = dirty && (!!target || hasDocumentContent(current));
+      if (!needsSave) return;
+      const ok = await saveSnapshotRef.current({ silent: true, auto: true });
+      if (!ok) {
+        event.preventDefault();
+        setCloseWarning(lastSaveErrorRef.current || t(
+          "文档未能自动保存，请检查后重试。",
+          "The document could not be saved automatically. Please check and try again."
+        ));
+        return;
+      }
+      const latest = formRef.current;
+      const stillDirty = savedFormRef.current !== null && latest !== savedFormRef.current;
+      if (stillDirty && (overwriteTargetRef.current || hasDocumentContent(latest))) {
+        const ok2 = await saveSnapshotRef.current({ silent: true, auto: true });
+        if (!ok2) {
+          event.preventDefault();
+          setCloseWarning(lastSaveErrorRef.current || t(
+            "文档未能自动保存，请检查后重试。",
+            "The document could not be saved automatically. Please check and try again."
+          ));
+          return;
+        }
+      }
+      await flushConfigNow();
+    } catch (e: any) {
+      event.preventDefault();
+      setCloseWarning(e?.message || String(e));
+    } finally {
+      closingRef.current = false;
+    }
+  };
+  handleCloseRequestRef.current = handleCloseRequest;
+
+  const retryCloseSave = async () => {
+    setCloseWarning(null);
+    try {
+      await flushConfigNow();
+      const ok = await saveSnapshotRef.current({ silent: true, auto: true });
+      if (!ok) {
+        setCloseWarning(lastSaveErrorRef.current || t(
+          "文档未能自动保存，请检查后重试。",
+          "The document could not be saved automatically. Please check and try again."
+        ));
+        return;
+      }
+      await flushConfigNow();
+      destroyingRef.current = true;
+      await getCurrentWindow().destroy();
+    } catch (e: any) {
+      destroyingRef.current = false;
+      setCloseWarning(e?.message || String(e));
+    }
+  };
+
+  const discardAndClose = async () => {
+    setCloseWarning(null);
+    destroyingRef.current = true;
+    try {
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      destroyingRef.current = false;
+      console.error("destroy window failed", e);
+    }
+  };
+
+  // Native close is held by the JS listener; only failed/blocked saves prevent
+  // the default destroy, so a clean or successfully auto-saved window closes.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWindow().onCloseRequested(async (event) => {
+        await handleCloseRequestRef.current(event);
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      }).catch((e) => console.error("onCloseRequested failed", e));
+    } catch (e) {
+      console.error("close listener setup failed", e);
+    }
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadSnapshotNow = async (id: number, remote = false, label = "") => {
     try {
@@ -5598,6 +5972,8 @@ function App() {
       // Whatever the load auto-reconciled (pool claims, draft numbering) is the
       // baseline, so a freshly loaded document is never considered "unsaved".
       savedFormRef.current = formRef.current;
+      await persistSession();
+      try { await invoke("save_config", { data: formRef.current }); } catch {}
     } catch (e) {
       console.error("loadSnapshot failed", e);
     }
@@ -8397,8 +8773,8 @@ function App() {
     }
 
     const pages: Array<{ title: string; sub: string; icon: any; tone: string; action: () => void; key: string; hay: string }> = [
-      { title: t("银行单据", "Bank Document"), sub: t("文档", "Document"), icon: IconBank, tone: "", action: () => { setTab("bank"); updateField("doc_type", "bank"); }, key: "page-bank", hay: "bank document 银行" },
-      { title: t("进口单据", "Import Document"), sub: t("文档", "Document"), icon: IconTruck, tone: "", action: () => { setTab("import"); updateField("doc_type", "import"); }, key: "page-import", hay: "import document 进口" },
+      { title: t("银行单据", "Bank Document"), sub: t("文档", "Document"), icon: IconBank, tone: "", action: () => switchDocType("bank"), key: "page-bank", hay: "bank document 银行" },
+      { title: t("进口单据", "Import Document"), sub: t("文档", "Document"), icon: IconTruck, tone: "", action: () => switchDocType("import"), key: "page-import", hay: "import document 进口" },
       { title: t("日报分录", "Daily Entries"), sub: t("工作区", "Workspace"), icon: IconList, tone: "teal", action: () => setTab("entries"), key: "page-entries", hay: "daily entries journal 日报分录" },
       { title: t("供应商", "Suppliers"), sub: t("工作区", "Workspace"), icon: IconBuilding, tone: "blue", action: () => setTab("suppliers"), key: "page-suppliers", hay: "suppliers 供应商" },
       { title: t("发票池", "Invoice Pool"), sub: t("工作区", "Workspace"), icon: IconLayers, tone: "violet", action: () => openPool(), key: "page-pool", hay: "invoice pool 发票池" },
@@ -8703,10 +9079,10 @@ function App() {
               <IconSearch size={16} />
             </button>
             <span className="rail-div" />
-            <button className={`rail-btn${tab === "bank" ? " on" : ""}`} data-tip={t("银行", "Bank")} aria-label={t("银行", "Bank")} onClick={() => { setTab("bank"); updateField("doc_type", "bank"); }}>
+            <button className={`rail-btn${tab === "bank" ? " on" : ""}`} data-tip={t("银行", "Bank")} aria-label={t("银行", "Bank")} onClick={() => switchDocType("bank")}>
               <IconBank size={16} />
             </button>
-            <button className={`rail-btn${tab === "import" ? " on" : ""}`} data-tip={t("进口", "Import")} aria-label={t("进口", "Import")} onClick={() => { setTab("import"); updateField("doc_type", "import"); }}>
+            <button className={`rail-btn${tab === "import" ? " on" : ""}`} data-tip={t("进口", "Import")} aria-label={t("进口", "Import")} onClick={() => switchDocType("import")}>
               <IconTruck size={16} />
             </button>
             <button className={`rail-btn${tab === "entries" ? " on" : ""}`} data-tip={t("日报分录", "Daily Entries")} aria-label={t("日报分录", "Daily Entries")} onClick={() => setTab("entries")}>
@@ -8728,7 +9104,7 @@ function App() {
               <button className="rail-avatar" data-tip={authUser || t("登录以同步", "Sign in to sync")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
                 {authUser ? authUser.charAt(0).toUpperCase() : "?"}
               </button>
-              <button className="rail-save" data-tip={t("保存", "Save")} aria-label={t("保存", "Save")} onClick={saveSnapshot}>
+              <button className="rail-save" data-tip={t("保存", "Save")} aria-label={t("保存", "Save")} onClick={() => void saveSnapshot()}>
                 <IconSave size={15} color="#fff" />
               </button>
             </div>
@@ -8811,8 +9187,8 @@ function App() {
                 {sidebarSections.document && (
                   <div className="sb-acc-body">
                     <div className="sb-seg">
-                      <button className={tab === "bank" ? "on" : ""} type="button" onClick={() => { setTab("bank"); updateField("doc_type", "bank"); }}>{t("银行", "Bank")}</button>
-                      <button className={tab === "import" ? "on" : ""} type="button" onClick={() => { setTab("import"); updateField("doc_type", "import"); }}>{t("进口", "Import")}</button>
+                      <button className={tab === "bank" ? "on" : ""} type="button" onClick={() => switchDocType("bank")}>{t("银行", "Bank")}</button>
+                      <button className={tab === "import" ? "on" : ""} type="button" onClick={() => switchDocType("import")}>{t("进口", "Import")}</button>
                     </div>
                   </div>
                 )}
@@ -8881,7 +9257,7 @@ function App() {
                   {t("登录以同步", "Sign in to sync")}
                 </button>
               )}
-              <button className="sb-save-btn" onClick={saveSnapshot} data-tip={t("保存", "Save")}>
+              <button className="sb-save-btn" onClick={() => void saveSnapshot()} data-tip={t("保存", "Save")}>
                 <IconSave size={14} color="#fff" /> <span>{t("保存文档", "Save Document")}</span>
               </button>
               <div className="sb-actions">
@@ -10021,6 +10397,24 @@ function App() {
                 const ok = await saveSnapshot();
                 if (ok) { setPendingAction(null); run(); }
               }}>{t("保存并继续", "Save & continue")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {closeWarning && (
+        <div className="modal-overlay history-overlay" style={{ position: 'fixed', zIndex: 401 }}>
+          <div className="modal history-modal unsaved-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3><span className="uc-ico">⚠</span> {t("文档尚未保存", "Document not saved")}</h3>
+            </div>
+            <div className="uc-body">
+              <p>{t("自动保存未能完成。关闭应用会丢失未保存的更改。", "Automatic save could not complete. Closing now would lose unsaved changes.")}</p>
+              {closeWarning && <p style={{ color: 'var(--red)', marginTop: 8 }}>{closeWarning}</p>}
+            </div>
+            <div className="uc-actions">
+              <button className="hc-btn" onClick={() => setCloseWarning(null)}>{t("继续编辑", "Keep editing")}</button>
+              <button className="hc-btn pri" onClick={() => void retryCloseSave()}>{t("重新保存并关闭", "Save & close")}</button>
+              <button className="hc-btn hc-danger" onClick={() => void discardAndClose()}>{t("放弃更改并关闭", "Discard changes & close")}</button>
             </div>
           </div>
         </div>

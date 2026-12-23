@@ -4144,6 +4144,7 @@ mark.de-hl {
 .sb-pill.saved, .sb-pill.green { color:#6ee7b7; background:rgba(16,185,129,.16); border:1px solid rgba(52,211,153,.22); }
 .sb-pill.draft { color:#fcd34d; background:rgba(251,191,36,.14); border:1px solid rgba(251,191,36,.22); }
 .sb-pill.dirty { color:#fff; background:rgba(239,68,68,.85); border:1px solid rgba(239,68,68,.9); }
+.sb-pill.saving { color:#7dd3fc; background:rgba(56,189,248,.16); border:1px solid rgba(56,189,248,.3); }
 .sb-pill.orange { color:#fcd34d; background:rgba(251,191,36,.14); border:1px solid rgba(251,191,36,.22); }
 .sb-pill.red { color:#fca5a5; background:rgba(239,68,68,.14); border:1px solid rgba(239,68,68,.22); }
 .sb-pill.gray { color:#cbd5e1; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.1); }

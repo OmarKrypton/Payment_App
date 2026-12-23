@@ -76,6 +76,16 @@ fn save_config(data: FormData) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn load_session() -> serde_json::Value {
+    config::load_session()
+}
+
+#[tauri::command]
+fn save_session(session: serde_json::Value) -> Result<(), String> {
+    config::save_session(session)
+}
+
+#[tauri::command]
 fn compute_retention(val_1b: String, ret_rate: String) -> f64 {
     let base: f64 = val_1b.parse().unwrap_or(0.0);
     let rate: f64 = ret_rate.trim_end_matches('%').parse().unwrap_or(0.0);
@@ -739,6 +749,8 @@ pub fn run() {
             recalculate,
             load_config,
             save_config,
+            load_session,
+            save_session,
             compute_retention,
             list_history,
             list_history_summaries,
