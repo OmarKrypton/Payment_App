@@ -7,7 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, claimPoolInvoiceRemoteDetailed, releasePoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -2341,6 +2341,7 @@ function App() {
   const [poolUploadProgress, setPoolUploadProgress] = useState<{ done: number; total: number } | null>(null);
   const [poolPage, setPoolPage] = useState<any | null>(null);
   const [poolPageNonce, setPoolPageNonce] = useState(0);
+  const [suppliersCacheNonce, setSuppliersCacheNonce] = useState(0);
   const poolHeaderStats = useMemo(() => {
     let invoices = 0, creditNotes = 0, unclaimed = 0, claimed = 0;
     for (const p of poolList as any[]) {
@@ -2470,7 +2471,14 @@ function App() {
     viewStamps.current[view] = { key, at: Date.now() };
   }, []);
   const invalidateView = useCallback((...views: string[]) => {
-    for (const v of views) delete viewStamps.current[v];
+    let suppliersChanged = false;
+    for (const v of views) {
+      delete viewStamps.current[v];
+      if (v === "suppliers") suppliersChanged = true;
+    }
+    // If the Suppliers tab is open (or opened later), an explicit invalidation
+    // must re-run its load even when the TTL has not elapsed yet.
+    if (suppliersChanged) setSuppliersCacheNonce((n) => n + 1);
   }, []);
 
   const showAlert = useCallback((msg: string) => setModalMsg(msg), []);
@@ -5658,6 +5666,7 @@ function App() {
       savedFormRef.current = savedBaseline;
       setDocStatus("saved");
       lastSaveErrorRef.current = "";
+      invalidateView("suppliers");
       await persistSession();
       try { await invoke("save_config", { data: formRef.current }); } catch {}
       if (!opts?.auto) {
@@ -5752,6 +5761,7 @@ function App() {
       savedFormRef.current = savedBaseline;
       setDocStatus("saved");
       lastSaveErrorRef.current = "";
+      invalidateView("suppliers");
       await persistSession();
       try { await invoke("save_config", { data: formRef.current }); } catch {}
       if (!opts?.auto) {
@@ -6589,7 +6599,23 @@ function App() {
         const remaining = { ...pendingUnclaims };
         for (const [uuid, expectedOwner] of Object.entries(pendingUnclaims)) {
           try {
-            await markPoolAvailableRemoteIfOwner(uuid, expectedOwner);
+            const result = await releasePoolInvoiceRemote(uuid, expectedOwner);
+            if (result.outcome === "other_owner") {
+              console.warn("pending pool unclaim superseded by another owner", uuid, result.owner);
+              const owner = String(result.owner || "").trim();
+              try {
+                const rows = await invoke<any[]>("get_pool_invoices_by_uuids", { uuids: [uuid] });
+                const localRow = (Array.isArray(rows) ? rows : []).find(
+                  (x: any) => String(x?.uuid || "").trim().toUpperCase() === uuid.trim().toUpperCase(),
+                );
+                if (localRow?.id != null) {
+                  await invoke("mark_pool_invoice_used", { id: localRow.id, snapshotId: 0, snapshotLabel: owner });
+                  await invoke("ack_pool_claim_label", { uuid, usedByLabel: owner });
+                }
+              } catch (restoreErr) {
+                console.error("restore pending-unclaim owner failed", uuid, restoreErr);
+              }
+            }
             delete remaining[uuid];
           } catch (e) {
             console.error("pending pool unclaim failed", uuid, e);
@@ -7640,7 +7666,7 @@ function App() {
       await Promise.all([loadManualSuppliers(), loadWhtCerts()]);
       loadSuppliersData(true);
     })();
-  }, [tab, authUser]);
+  }, [tab, authUser, suppliersCacheNonce]);
 
   const loadManualSuppliers = async () => {
     if (!authUser) return; // keep the local cache when signed out
@@ -8066,27 +8092,47 @@ function App() {
     showAlert(t("本文档没有可验证的已附加发票", "This document has no attached invoices to validate"));
   };
 
-  // Push claims made by an attach action without taking a cloud row that is
-  // already owned by another document. Local attach stays responsive offline;
-  // the next sync reconciles any claim that could not be delivered.
-  const claimPoolRowsRemote = async (rows: any[], serial: string): Promise<void> => {
-    if (!authUser) return;
-    for (const p of rows) {
-      if (!p?.uuid) continue;
-      try {
-        const outcome = await claimPoolInvoiceRemote(p.uuid, serial);
-        if (outcome === "conflict") {
-          console.warn("attach claim skipped: cloud row is owned by another document", p.uuid);
-          await ackPendingPoolClaimLabel(p.uuid, serial);
-        } else if (outcome === "claimed") {
-          await ackPendingPoolClaimLabel(p.uuid, serial);
-        }
-        // "missing": keep the pending local claim; after the outbox uploads
-        // this row, the next sync will conditionally claim it in the cloud.
-      } catch (e) {
-        console.error("attach claim remote update failed", p.uuid, e);
+  // Check/claim a pool invoice in the cloud BEFORE attaching it to the local
+  // document. Previously attach mutated the form first and only logged a
+  // conflict, leaving the document/validation looking successful while the
+  // cloud row belonged to another document. A missing row or offline error
+  // still attaches locally and leaves the pending claim queued for upload.
+  const precheckPoolRowClaim = async (
+    p: any,
+    serial: string,
+  ): Promise<{ ok: true; claimedRemote: boolean } | { ok: false; owner: string; status: string }> => {
+    if (!authUser || !p?.uuid) return { ok: true, claimedRemote: false };
+    try {
+      const result = await claimPoolInvoiceRemoteDetailed(p.uuid, serial);
+      if (result.outcome === "conflict") {
+        console.warn("attach blocked: cloud row is owned by another document", p.uuid, result.owner, result.status);
+        return { ok: false, owner: result.owner || "", status: result.status || "used" };
       }
+      return { ok: true, claimedRemote: result.outcome === "claimed" };
+    } catch (e) {
+      console.error("attach claim remote check failed", p.uuid, e);
+      return { ok: true, claimedRemote: false };
     }
+  };
+
+  const showPoolAttachConflict = (count: number, owners: string[]) => {
+    const uniqueOwners = Array.from(new Set(owners.map((o) => String(o || "").trim()).filter(Boolean)));
+    const ownerText = uniqueOwners.join(", ");
+    showAlert(t(
+      `${count} 张发票已被另一文档认领${ownerText ? `（${ownerText}）` : ""}，无法添加到当前文档。发票池已刷新。`,
+      `${count} invoice(s) are already claimed by another document${ownerText ? ` (${ownerText})` : ""} and cannot be added to this document. The pool was refreshed.`,
+    ));
+  };
+
+  const markPoolRowUsedAfterClaim = async (p: any, serial: string, claimedRemote: boolean) => {
+    try {
+      await invoke("mark_pool_invoice_used", { id: p.id, snapshotId: 0, snapshotLabel: serial });
+    } catch (e) {
+      console.error("mark_pool_invoice_used failed after attach", p?.id, e);
+    }
+    // mark_pool_invoice_used enqueues a pending claim; if the guarded remote
+    // claim already succeeded, acknowledge that local queue entry right away.
+    if (claimedRemote && p?.uuid) await ackPendingPoolClaimLabel(p.uuid, serial);
   };
 
   // ETA invoices carry the buyer's tax ID in receiverId. Use it to fill a blank
@@ -8113,6 +8159,7 @@ function App() {
       return;
     }
     await ensureDraftNo();
+    const serial = currentClaimLabel();
     const current = [...(formRef.current.import_entries ?? [])];
     const entryImp = (e: any) => ({
       ...e,
@@ -8125,7 +8172,6 @@ function App() {
     // Match an existing typed service entry (by attached invoice or invoice id in
     // the service name). If found, just attach the pill instead of adding a row.
     const idx = current.findIndex((e: any) => entryMatchesPoolInvoice(e, p));
-    let nextEntries: any[];
     if (idx >= 0) {
       const same = current[idx];
       const alreadySame = (String(same.attached_uuid || "").trim() && String(p.uuid || "").trim())
@@ -8135,44 +8181,101 @@ function App() {
         showAlert(t("该发票已在此文档中", "This invoice is already in this document"));
         return;
       }
+    }
+    // Confirm ownership BEFORE changing the open document. If another document
+    // already owns this cloud row, leave the form untouched, explain why, and
+    // refresh the pool so the stale local "available" row disappears.
+    const pre = await precheckPoolRowClaim(p, serial);
+    if (!pre.ok) {
+      showPoolAttachConflict(1, [pre.owner]);
+      void loadPool(true);
+      return;
+    }
+    let nextEntries: any[];
+    if (idx >= 0) {
+      const same = current[idx];
       current[idx] = { ...entryImp(same), ...creditMetaForPool(p) };
       nextEntries = current;
     } else {
       nextEntries = [...current, poolToImportEntry(p)];
     }
+    const prevForm = formRef.current;
     const nextForm = withBuyerTaxFromPool(
       { ...formRef.current, import_entries: nextEntries },
       [p],
     );
     formRef.current = nextForm;
-    await recalc(nextForm);
-    await markPoolClaimed(id);
+    try {
+      await recalc(nextForm);
+    } catch (e) {
+      formRef.current = prevForm;
+      try { await recalc(prevForm); } catch {}
+      if (pre.claimedRemote && p.uuid) {
+        try { await releasePoolInvoiceRemote(p.uuid, serial); } catch {}
+      }
+      showAlert(`${t("添加失败", "Could not attach invoice")}: ${(e as any)?.message || e}`);
+      return;
+    }
+    await markPoolRowUsedAfterClaim(p, serial, pre.claimedRemote);
+    await loadPool();
     await validateImportEntries(nextEntries);
   };
 
   const attachBatchImportEntriesFromPool = async (rowIds: number[]) => {
-    if (rowIds.length === 0) return;
+    const uniqueIds = Array.from(new Set(rowIds));
+    if (uniqueIds.length === 0) return;
     await ensureDraftNo();
+    const serial = currentClaimLabel();
     const current = [...(formRef.current.import_entries ?? [])];
-    const items = rowIds.map(id => poolList.find((x: any) => x.id === id)).filter(Boolean) as any[];
+    const items = uniqueIds.map(id => poolList.find((x: any) => x.id === id)).filter(Boolean) as any[];
     const usable = items.filter(p => isInvoiceUsable(p.id));
     const blockedCount = items.length - usable.length;
     if (blockedCount > 0) {
       showAlert(`${t("部分文档是贷项通知单、已被取消或已拒绝，无法使用", "Some documents are credit notes or were cancelled/rejected and cannot be used")} (${blockedCount})`);
     }
     if (usable.length === 0) return;
-    const entries = [...current];
-    const toClaim: any[] = [];
-    const usedClaimed: any[] = [];
+    const candidateList: { p: any; idx: number }[] = [];
+    const alreadyInDoc: any[] = [];
     for (const p of usable) {
-      const idx = entries.findIndex((e: any) => entryMatchesPoolInvoice(e, p));
+      const idx = current.findIndex((e: any) => entryMatchesPoolInvoice(e, p));
       if (idx >= 0) {
-        const same = entries[idx];
+        const same = current[idx];
         const alreadySame = (String(same.attached_uuid || "").trim() && String(p.uuid || "").trim())
           ? String(same.attached_uuid).trim() === String(p.uuid).trim()
           : same.attached_invoice === p.invoice_id;
-        if (alreadySame) { usedClaimed.push(p); continue; }
-        entries[idx] = {
+        if (alreadySame) { alreadyInDoc.push(p); continue; }
+        candidateList.push({ p, idx });
+      } else {
+        candidateList.push({ p, idx: -1 });
+      }
+    }
+    if (candidateList.length === 0) {
+      if (alreadyInDoc.length > 0) showAlert(t("选中的发票已在此文档中", "Selected invoices are already in this document"));
+      return;
+    }
+    const allowed: { p: any; idx: number; claimedRemote: boolean }[] = [];
+    const conflictOwners: string[] = [];
+    let conflictCount = 0;
+    for (const c of candidateList) {
+      const pre = await precheckPoolRowClaim(c.p, serial);
+      if (!pre.ok) {
+        conflictCount += 1;
+        conflictOwners.push(pre.owner);
+      } else {
+        allowed.push({ ...c, claimedRemote: pre.claimedRemote });
+      }
+    }
+    if (conflictCount > 0) showPoolAttachConflict(conflictCount, conflictOwners);
+    if (allowed.length === 0) {
+      if (conflictCount > 0) void loadPool(true);
+      return;
+    }
+    const entries = [...current];
+    for (const c of allowed) {
+      const { p } = c;
+      if (c.idx >= 0) {
+        const same = entries[c.idx];
+        entries[c.idx] = {
           ...same,
           attached_invoice: p.invoice_id,
           attached_uuid: p.uuid || "",
@@ -8180,41 +8283,38 @@ function App() {
           seller_tax_id: p.seller_tax_id || same.seller_tax_id || "",
           ...creditMetaForPool(p),
         };
-        toClaim.push(p);
       } else {
         entries.push(poolToImportEntry(p));
-        toClaim.push(p);
       }
     }
-    if (toClaim.length === 0) {
-      if (usedClaimed.length > 0) showAlert(t("选中的发票已在此文档中", "Selected invoices are already in this document"));
-      return;
-    }
+    const allowedRows = allowed.map(c => c.p);
+    const prevForm = formRef.current;
     const nextForm = withBuyerTaxFromPool(
       { ...formRef.current, import_entries: entries },
-      toClaim,
+      allowedRows,
     );
     formRef.current = nextForm;
-    await recalc(nextForm);
-    const serial = currentClaimLabel();
-    const freshIds = toClaim.map(p => p.id);
     try {
-      await invoke("mark_pool_invoices_used", { ids: freshIds, snapshotId: 0, snapshotLabel: serial });
+      await recalc(nextForm);
+    } catch (e) {
+      formRef.current = prevForm;
+      try { await recalc(prevForm); } catch {}
+      for (const c of allowed) {
+        if (c.claimedRemote && c.p.uuid) {
+          try { await releasePoolInvoiceRemote(c.p.uuid, serial); } catch {}
+        }
+      }
+      showAlert(`${t("添加失败", "Could not attach invoices")}: ${(e as any)?.message || e}`);
+      return;
+    }
+    try {
+      await invoke("mark_pool_invoices_used", { ids: allowedRows.map(p => p.id), snapshotId: 0, snapshotLabel: serial });
     } catch {}
-    await claimPoolRowsRemote(toClaim, serial);
+    for (const c of allowed) {
+      if (c.claimedRemote && c.p.uuid) await ackPendingPoolClaimLabel(c.p.uuid, serial);
+    }
     await loadPool();
     await validateImportEntries(entries);
-  };
-
-  const markPoolClaimed = async (id: number) => {
-    const p = poolList.find((x: any) => x.id === id);
-    if (!p) return;
-    const serial = currentClaimLabel();
-    try {
-      await invoke("mark_pool_invoice_used", { id, snapshotId: 0, snapshotLabel: serial });
-    } catch {}
-    await claimPoolRowsRemote([p], serial);
-    await loadPool();
   };
 
   const attachFromPool = async (id: number) => {
@@ -8231,15 +8331,34 @@ function App() {
       showAlert(t("该发票已在此文档中", "This invoice is already in this document"));
       return;
     }
+    await ensureDraftNo();
+    const serial = currentClaimLabel();
+    const pre = await precheckPoolRowClaim(p, serial);
+    if (!pre.ok) {
+      showPoolAttachConflict(1, [pre.owner]);
+      void loadPool(true);
+      return;
+    }
     const arr = [...currentInvoices, poolToBankInvoice(p)];
+    const prevForm = formRef.current;
     const nextForm = withBuyerTaxFromPool(
       { ...formRef.current, invoices: arr },
       [p],
     );
     formRef.current = nextForm;
-    await recalc(nextForm);
-    await ensureDraftNo();
-    await markPoolClaimed(id);
+    try {
+      await recalc(nextForm);
+    } catch (e) {
+      formRef.current = prevForm;
+      try { await recalc(prevForm); } catch {}
+      if (pre.claimedRemote && p.uuid) {
+        try { await releasePoolInvoiceRemote(p.uuid, serial); } catch {}
+      }
+      showAlert(`${t("添加失败", "Could not attach invoice")}: ${(e as any)?.message || e}`);
+      return;
+    }
+    await markPoolRowUsedAfterClaim(p, serial, pre.claimedRemote);
+    await loadPool();
     // Compare every pool-attached invoice still in this document against the
     // bank document fields, so adding multiple invoices one-by-one always shows
     // the full set of comparisons together.
@@ -8266,9 +8385,10 @@ function App() {
 
   const attachBatchFromPool = async (rowIds: number[]) => {
     if (data.doc_type === "import") return attachBatchImportEntriesFromPool(rowIds);
-    if (rowIds.length === 0) return;
+    const uniqueIds = Array.from(new Set(rowIds));
+    if (uniqueIds.length === 0) return;
     const currentInvoices = [...(formRef.current.invoices ?? [])];
-    const items = rowIds.map(id => poolList.find((x: any) => x.id === id)).filter(Boolean);
+    const items = uniqueIds.map(id => poolList.find((x: any) => x.id === id)).filter(Boolean);
     const samePoolItem = (a: any, b: any) =>
       (String(a.uuid || "").trim() && String(b.uuid || "").trim())
         ? String(a.uuid).trim() === String(b.uuid).trim()
@@ -8285,25 +8405,58 @@ function App() {
       }
       return;
     }
-    const arr = [
-      ...currentInvoices,
-      ...fresh.map((p) => poolToBankInvoice(p)),
-    ];
-    const nextForm = withBuyerTaxFromPool(
-      { ...formRef.current, invoices: arr },
-      fresh,
-    );
-    formRef.current = nextForm;
-    await recalc(nextForm);
     await ensureDraftNo();
     const serial = currentClaimLabel();
-    const freshIds = fresh.map(p => p!.id);
+    const allowed: { p: any; claimedRemote: boolean }[] = [];
+    const conflictOwners: string[] = [];
+    let conflictCount = 0;
+    for (const p of fresh) {
+      const pre = await precheckPoolRowClaim(p!, serial);
+      if (!pre.ok) {
+        conflictCount += 1;
+        conflictOwners.push(pre.owner);
+      } else {
+        allowed.push({ p, claimedRemote: pre.claimedRemote });
+      }
+    }
+    if (conflictCount > 0) showPoolAttachConflict(conflictCount, conflictOwners);
+    if (allowed.length === 0) {
+      if (conflictCount > 0) void loadPool(true);
+      return;
+    }
+    const allowedRows = allowed.map(a => a.p);
+    const arr = [
+      ...currentInvoices,
+      ...allowedRows.map((p) => poolToBankInvoice(p)),
+    ];
+    const prevForm = formRef.current;
+    const nextForm = withBuyerTaxFromPool(
+      { ...formRef.current, invoices: arr },
+      allowedRows,
+    );
+    formRef.current = nextForm;
     try {
-      await invoke("mark_pool_invoices_used", { ids: freshIds, snapshotId: 0, snapshotLabel: serial });
+      await recalc(nextForm);
+    } catch (e) {
+      formRef.current = prevForm;
+      try { await recalc(prevForm); } catch {}
+      for (const a of allowed) {
+        if (a.claimedRemote && a.p.uuid) {
+          try { await releasePoolInvoiceRemote(a.p.uuid, serial); } catch {}
+        }
+      }
+      showAlert(`${t("添加失败", "Could not attach invoices")}: ${(e as any)?.message || e}`);
+      return;
+    }
+    const allowedIds = allowedRows.map(p => p!.id);
+    try {
+      await invoke("mark_pool_invoices_used", { ids: allowedIds, snapshotId: 0, snapshotLabel: serial });
     } catch {}
-    await claimPoolRowsRemote(fresh, serial);
+    for (const a of allowed) {
+      if (a.claimedRemote && a.p.uuid) await ackPendingPoolClaimLabel(a.p.uuid, serial);
+    }
     await loadPool();
-    if (fresh.length > 0) {
+    if (allowed.length > 0) {
       try {
         const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
         const attached = arr.filter(inv => poolIds.has(inv.invoice_no));
@@ -8331,9 +8484,11 @@ function App() {
   // row delete, pool Unclaim, mark-unpaid, and moving invoices to a new
   // document. Local SQLite, Supabase and the rendered list are updated
   // together, so the pool never keeps showing a stale "Claimed" badge.
-  const releasePoolRows = async (rows: any[]): Promise<number> => {
+  type PoolReleaseSummary = { released: number; conflicts: { uuid: string; owner: string }[] };
+  const releasePoolRows = async (rows: any[]): Promise<PoolReleaseSummary> => {
     const eligible = rows.filter((r) => r && r.id != null && r.status === "used");
-    if (eligible.length === 0) return 0;
+    const summary: PoolReleaseSummary = { released: 0, conflicts: [] };
+    if (eligible.length === 0) return summary;
     // Keep a concurrent periodic sync from pulling the old "used" row back
     // while the release is still travelling to Supabase.
     poolSyncInFlight.current = true;
@@ -8350,23 +8505,44 @@ function App() {
         catch (e) { console.error("mark_pool_invoice_available failed", r.id, e); }
       }
       // Release the cloud claim conditionally. A stale local row must never
-      // clear a claim another device made after this device last pulled.
+      // clear a claim another device made after this device last pulled. When
+      // the cloud row now belongs to another document, restore that ownership
+      // locally instead of pretending the unclaim succeeded.
       const pending = { ...pendingPoolUnclaimsRef.current };
       if (authUser) {
         for (const r of eligible) {
-          if (!r.uuid) continue;
+          const expected = String(r.used_by_label || "").trim();
+          if (!r.uuid) { summary.released += 1; continue; }
           try {
-            await markPoolAvailableRemoteIfOwner(r.uuid, String(r.used_by_label || "").trim());
-            delete pending[r.uuid];
+            const result = await releasePoolInvoiceRemote(r.uuid, expected);
+            if (result.outcome === "released" || result.outcome === "available" || result.outcome === "missing") {
+              delete pending[r.uuid];
+              summary.released += 1;
+            } else {
+              // other_owner: the cloud row is still claimed, by a newer document.
+              const owner = String(result.owner || "").trim();
+              delete pending[r.uuid];
+              summary.conflicts.push({ uuid: r.uuid, owner });
+              try {
+                await invoke("mark_pool_invoice_used", { id: r.id, snapshotId: 0, snapshotLabel: owner });
+                if (r.uuid) await invoke("ack_pool_claim_label", { uuid: r.uuid, usedByLabel: owner });
+              } catch (restoreErr) {
+                console.error("restore pool ownership after release conflict failed", r.uuid, restoreErr);
+              }
+            }
           } catch (e) {
-            console.error("markPoolAvailableRemoteIfOwner failed", r.uuid, e);
-            pending[r.uuid] = String(r.used_by_label || "").trim();
+            console.error("releasePoolInvoiceRemote failed", r.uuid, e);
+            pending[r.uuid] = expected;
+            // The local intent is kept and retried after reconnecting.
+            summary.released += 1;
           }
         }
       } else {
         // Remember the unclaim so it can be sent after the next sign-in.
         for (const r of eligible) {
-          if (r.uuid) pending[r.uuid] = String(r.used_by_label || "").trim();
+          const expected = String(r.used_by_label || "").trim();
+          if (r.uuid) pending[r.uuid] = expected;
+          summary.released += 1;
         }
       }
       persistPendingPoolUnclaims(pending);
@@ -8377,7 +8553,7 @@ function App() {
         setPoolPageNonce((n) => n + 1);
         markViewLoaded("pool", "pool");
       } catch (e) { console.error("refresh pool after release failed", e); }
-      return eligible.length;
+      return summary;
     } finally {
       poolSyncInFlight.current = false;
     }
@@ -8564,6 +8740,7 @@ function App() {
     setPaidBusy(true);
     try {
       let released = 0;
+      let releaseConflicts: { uuid: string; owner: string }[] = [];
       let docForRelease: any = null;
       let releaseLabel = "";
       let changedLabel = "";
@@ -8670,18 +8847,23 @@ function App() {
 
       if (release && docForRelease) {
         const rows = await documentPoolRows(docForRelease, releaseLabel);
-        released = await releasePoolRows(rows);
+        const releaseResult = await releasePoolRows(rows);
+        released = releaseResult.released;
+        releaseConflicts = releaseResult.conflicts;
         invalidateView("history");
       }
       // Rebuild the supplier/double-pay index so the new status is reflected
       // immediately anywhere the document list is used.
       try { await loadSavedDocsIndex(); } catch {}
       const what = next ? t("已标记为已付款", "Marked as paid") : t("已标记为未付款", "Marked as unpaid");
-      const extra = released > 0
+      const conflictExtra = releaseConflicts.length > 0
+        ? ` · ${releaseConflicts.length} ${t("张发票仍由其他文档认领", "invoice(s) still claimed by another document")}`
+        : "";
+      const extra = (released > 0
         ? ` · ${released} ${t("张发票已退回发票池", "invoice(s) released to the pool")}`
         : (!next && (paidDialog?.claimCount ?? 0) > 0 && !release
           ? ` · ${t("发票仍保持认领状态", "invoices remain claimed")}`
-          : "");
+          : "")) + conflictExtra;
       showAlert(`${what} (${changedLabel})${extra}`);
     } finally {
       setPaidBusy(false);
@@ -8699,10 +8881,16 @@ function App() {
     const p = poolList.find((x: any) => x.id === id);
     if (!p) return;
     try {
-      await releasePoolRows([p]);
-      // The pool row is free now; remove its attachment from the document that
-      // is open so the pill and the invoice line disappear immediately.
+      const result = await releasePoolRows([p]);
+      // Remove a false/stale local attachment from the open document either way;
+      // if another document owns the cloud claim, this document never owned it.
       await removePoolRowsFromOpenDocument([p]);
+      if (result.conflicts.length > 0) {
+        const owner = result.conflicts[0].owner;
+        showAlert(owner
+          ? `${t("这张发票目前由其他文档认领", "This invoice is currently claimed by another document")}: ${owner}`
+          : t("这张发票目前由其他文档认领", "This invoice is currently claimed by another document"));
+      }
     } catch (e: any) {
       showAlert(`${t("解除认领失败", "Unclaim failed")}: ${e.message || e}`);
     }

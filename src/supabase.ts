@@ -811,22 +811,128 @@ export async function markPoolsAvailableRemote(items: { uuid: string }[]): Promi
  * another device has made since; in that case this returns false and leaves the
  * cloud claim untouched.
  */
-export async function markPoolAvailableRemoteIfOwner(uuid: string, usedByLabel: string): Promise<boolean> {
+export type PoolReleaseOutcome = "released" | "available" | "other_owner" | "missing";
+export type PoolReleaseResult = {
+  outcome: PoolReleaseOutcome;
+  status?: string;
+  owner?: string;
+};
+
+/**
+ * Release a claim and explain why it did/did not change. `released` means this
+ * caller owned the cloud claim and cleared it. `available` means the row is
+ * already available. `other_owner` carries the current owner so the UI can
+ * reconcile local state instead of pretending the unclaim succeeded.
+ */
+export async function releasePoolInvoiceRemote(uuid: string, usedByLabel: string): Promise<PoolReleaseResult> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
-  if (!uuid) return false;
-  const { data, error } = await supabase
-    .from("pool_invoices")
-    .update({ status: "available", used_by_label: "" })
-    .eq("uuid", uuid)
-    .eq("status", "used")
-    .eq("used_by_label", usedByLabel)
-    .select("uuid");
-  if (error) throw error;
-  return (data?.length ?? 0) > 0;
+  if (!uuid) return { outcome: "missing" };
+  const expected = String(usedByLabel || "").trim();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { data, error } = await supabase
+      .from("pool_invoices")
+      .update({ status: "available", used_by_label: "" })
+      .eq("uuid", uuid)
+      .eq("status", "used")
+      .eq("used_by_label", expected)
+      .select("uuid");
+    if (error) throw error;
+    if ((data?.length ?? 0) > 0) {
+      return { outcome: "released", status: "available", owner: "" };
+    }
+    const { data: row, error: readError } = await supabase
+      .from("pool_invoices")
+      .select("uuid, status, used_by_label")
+      .eq("uuid", uuid)
+      .maybeSingle();
+    if (readError) throw readError;
+    if (!row) return { outcome: "missing" };
+    const status = String(row.status || "available");
+    const owner = String(row.used_by_label || "").trim();
+    if (status === "available") return { outcome: "available", status, owner };
+    if (status === "used" && owner === expected) {
+      // The guarded update raced with a claim read; retry once before giving up.
+      continue;
+    }
+    return { outcome: "other_owner", status, owner };
+  }
+  return { outcome: "other_owner", status: "used", owner: "" };
+}
+
+export async function markPoolAvailableRemoteIfOwner(uuid: string, usedByLabel: string): Promise<boolean> {
+  const result = await releasePoolInvoiceRemote(uuid, usedByLabel);
+  return result.outcome === "released";
 }
 
 export type PoolClaimOutcome = "claimed" | "conflict" | "missing";
+export type PoolClaimResult = {
+  outcome: PoolClaimOutcome;
+  status?: string;
+  owner?: string;
+};
+
+/**
+ * Claim an invoice only when it is still available (or already claimed by the
+ * same document), distinguishing a missing cloud row from a conflicting owner.
+ * Returns the current owner on conflict so the UI can explain who owns it.
+ */
+export async function claimPoolInvoiceRemoteDetailed(uuid: string, usedByLabel: string): Promise<PoolClaimResult> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  if (!uuid) return { outcome: "missing" };
+  const wantedOwner = String(usedByLabel || "").trim();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const available = await supabase
+      .from("pool_invoices")
+      .update({ status: "used", used_by_label: usedByLabel })
+      .eq("uuid", uuid)
+      .eq("status", "available")
+      .select("uuid");
+    if (available.error) throw available.error;
+    if ((available.data?.length ?? 0) > 0) {
+      return { outcome: "claimed", status: "used", owner: wantedOwner };
+    }
+    // Read the current owner once instead of issuing one update per possible
+    // state (not uploaded yet, already ours, orphaned claim with no serial, or
+    // another document's claim).
+    const { data: row, error } = await supabase
+      .from("pool_invoices")
+      .select("uuid, status, used_by_label")
+      .eq("uuid", uuid)
+      .maybeSingle();
+    if (error) throw error;
+    if (!row) return { outcome: "missing" };
+    const currentStatus = String(row.status || "available");
+    const currentOwner = String(row.used_by_label || "").trim();
+    if (currentStatus === "used" && currentOwner === wantedOwner) {
+      return { outcome: "claimed", status: currentStatus, owner: currentOwner };
+    }
+    // A "used" row with no label is not a real claim (the serial links the
+    // invoice to a document); a valid local claim may take it over.
+    if (currentStatus === "used" && currentOwner === "") {
+      const orphan = await supabase
+        .from("pool_invoices")
+        .update({ status: "used", used_by_label: usedByLabel })
+        .eq("uuid", uuid)
+        .eq("status", "used")
+        .eq("used_by_label", "")
+        .select("uuid");
+      if (orphan.error) throw orphan.error;
+      if ((orphan.data?.length ?? 0) > 0) {
+        return { outcome: "claimed", status: "used", owner: wantedOwner };
+      }
+      return { outcome: "conflict", status: "used", owner: "" };
+    }
+    if (currentStatus === "available") {
+      // A concurrent release flipped the row back to available between our
+      // guarded update and the read; retry once before reporting conflict.
+      continue;
+    }
+    return { outcome: "conflict", status: currentStatus, owner: currentOwner };
+  }
+  return { outcome: "conflict", status: "used", owner: "" };
+}
 
 /**
  * Claim an invoice only when it is still available (or already claimed by the
@@ -835,53 +941,7 @@ export type PoolClaimOutcome = "claimed" | "conflict" | "missing";
  * instead of dropping a claim for an invoice that has not reached the cloud.
  */
 export async function claimPoolInvoiceRemote(uuid: string, usedByLabel: string): Promise<PoolClaimOutcome> {
-  const session = await getSession();
-  if (!session) throw new Error("Not authenticated");
-  if (!uuid) return "missing";
-  const available = await supabase
-    .from("pool_invoices")
-    .update({ status: "used", used_by_label: usedByLabel })
-    .eq("uuid", uuid)
-    .eq("status", "available")
-    .select("uuid");
-  if (available.error) throw available.error;
-  if ((available.data?.length ?? 0) > 0) return "claimed";
-  // Read the current owner once instead of issuing one update per possible
-  // state (not uploaded yet, already ours, orphaned claim with no serial, or
-  // another document's claim).
-  const { data: row, error } = await supabase
-    .from("pool_invoices")
-    .select("uuid, status, used_by_label")
-    .eq("uuid", uuid)
-    .maybeSingle();
-  if (error) throw error;
-  if (!row) return "missing";
-  const currentStatus = String(row.status || "available");
-  const currentOwner = String(row.used_by_label || "").trim();
-  const wantedOwner = usedByLabel.trim();
-  if (currentStatus === "used" && currentOwner === wantedOwner) return "claimed";
-  // A "used" row with no label is not a real claim (the serial links the
-  // invoice to a document); a valid local claim may take it over.
-  if (currentStatus === "used" && currentOwner === "") {
-    const orphan = await supabase
-      .from("pool_invoices")
-      .update({ status: "used", used_by_label: usedByLabel })
-      .eq("uuid", uuid)
-      .eq("status", "used")
-      .eq("used_by_label", "")
-      .select("uuid");
-    if (orphan.error) throw orphan.error;
-    if ((orphan.data?.length ?? 0) > 0) return "claimed";
-    return "conflict";
-  }
-  if (currentStatus === "available") {
-    // The earlier guarded update matched no row, yet the row is available now
-    // (concurrent release between the two requests): return conflict/missing?
-    // Retrying the guarded claim would be safe, but treat it as conflict and
-    // let the next delta pull/sync retry rather than looping here.
-    return "conflict";
-  }
-  return "conflict";
+  return (await claimPoolInvoiceRemoteDetailed(uuid, usedByLabel)).outcome;
 }
 
 /**
