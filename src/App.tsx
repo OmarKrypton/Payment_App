@@ -664,7 +664,11 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
     let p: any = null;
     try { p = JSON.parse(h.data_json || "{}"); } catch {}
     if (!p || typeof p !== "object") continue;
-    const isImport = p.doc_type === "import";
+    const hasImportEntries = Array.isArray(p.import_entries) && p.import_entries.length > 0;
+    // Older snapshots can have import entries while doc_type is missing/blank.
+    // Treat those as import documents so their entries are never attributed
+    // through stale bank-level seller_tax_ids.
+    const isImport = p.doc_type === "import" || hasImportEntries;
     const docRef: SupplierDocRef = {
       id: h.id,
       label: h.label || "",
@@ -701,8 +705,10 @@ const buildSuppliers = (history: any[], pool: any[]): SupplierInfo[] => {
     } else {
       // A bank document belongs to a supplier only when one of its invoices
       // names that supplier. `seller_tax_ids` is a document-level scratch list
-      // and can retain an id whose invoice was later removed or replaced; using
-      // it as an independent source attached unrelated documents to suppliers.
+      // and can retain an id whose invoice was later removed or replaced; never
+      // let it attribute a document with no actual invoices.
+      const rawInvoices: any[] = Array.isArray(p.invoices) ? p.invoices : [];
+      if (rawInvoices.length === 0) continue;
       const invoiceIds = new Set<string>();
       (p.invoices || []).forEach((inv: any) => {
         const id = taxIdDigits(inv?.seller_tax_id);
@@ -1529,17 +1535,19 @@ const poolRowForImportEntry = (e: any, pool: any[]): any | null => {
   if (!inv) return null;
   const candidates = pool.filter(p => String(p?.invoice_id || "").trim() === inv);
   if (candidates.length === 0) return null;
+  const sameSeller = (p: any, raw: string) => {
+    const ps = taxIdDigits(p?.seller_tax_id);
+    const rs = taxIdDigits(raw);
+    return rs ? ps === rs : String(p?.seller_tax_id || "").trim() === String(raw || "").trim();
+  };
   const nameTax = extractTaxIdFromName(e.service_name || "");
-  if (nameTax) {
-    const byName = candidates.find(p => String(p?.seller_tax_id || "").trim() === nameTax);
-    if (byName) return byName;
-  }
+  // An invoice number like "14" or "28" can exist under several suppliers.
+  // Only resolve a legacy (no-UUID) attachment when its visible tax id or the
+  // stored seller explicitly agrees with a candidate; never let a single
+  // same-numbered pool row hijack an entry to an unrelated supplier.
+  if (nameTax) return candidates.find(p => sameSeller(p, nameTax)) || null;
   const es = String(e.seller_tax_id || "").trim();
-  if (es) {
-    const agreeing = candidates.find(p => String(p?.seller_tax_id || "").trim() === es);
-    if (agreeing) return agreeing;
-  }
-  if (candidates.length === 1) return candidates[0];
+  if (es) return candidates.find(p => sameSeller(p, es)) || null;
   return null;
 };
 
@@ -1558,7 +1566,9 @@ const resolveImportEntrySeller = (e: any, pool: any[]): string => {
   const fromPool = String(row?.seller_tax_id || "").trim();
   if (fromPool) return fromPool;
   if (nameTax) return nameTax;
-  return field;
+  // Hidden seller fields are only a legacy fallback for a well-formed 9-digit
+  // id; corrupted/guessed values must not attach the document to a supplier.
+  return taxIdDigits(field).length === 9 ? field : "";
 };
 
 // The seller tax id an import entry belongs to (explicit, or embedded in the name).
@@ -1960,9 +1970,14 @@ const SuppliersTab = memo(function SuppliersTab({
           <button className="hc-btn pri" onClick={() => setSupplierEditor({ taxId: "", name: "" })}>
             + {t("添加供应商", "Add Supplier")}
           </button>
+          {suppliersLoading && supplierData.length > 0 && (
+            <span style={{ fontSize: 11, opacity: 0.65, whiteSpace: "nowrap" }}>
+              {t("正在刷新…", "Refreshing…")}
+            </span>
+          )}
         </div>
 
-        {suppliersLoading ? (
+        {suppliersLoading && supplierData.length === 0 ? (
           <div className="history-empty">{t("加载中...", "Loading...")}</div>
         ) : filtered.length === 0 ? (
           <div className="history-empty">{t("没有供应商数据。请先保存文档并同步发票池。", "No supplier data. Save documents and sync the invoice pool first.")}</div>
@@ -2463,6 +2478,9 @@ function App() {
   const POOL_SYNC_MIN_MS = 120_000;
   const POOL_SYNC_PERIOD_MS = 180_000;
   const viewStamps = useRef<Record<string, { key: string; at: number }>>({});
+  const suppliersLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const suppliersReloadQueuedRef = useRef(false);
+  const suppliersSyncingInsideRef = useRef(false);
   const isViewFresh = useCallback((view: string, key: string, ttl = VIEW_TTL_MS) => {
     const s = viewStamps.current[view];
     return !!s && s.key === key && Date.now() - s.at < ttl;
@@ -2477,8 +2495,12 @@ function App() {
       if (v === "suppliers") suppliersChanged = true;
     }
     // If the Suppliers tab is open (or opened later), an explicit invalidation
-    // must re-run its load even when the TTL has not elapsed yet.
-    if (suppliersChanged) setSuppliersCacheNonce((n) => n + 1);
+    // must re-run its load even when the TTL has not elapsed yet. Pool sync
+    // triggered from inside the suppliers load itself is ignored: that load
+    // already reads the fresh pool after the sync returns.
+    if (suppliersChanged && !suppliersSyncingInsideRef.current) {
+      setSuppliersCacheNonce((n) => n + 1);
+    }
   }, []);
 
   const showAlert = useCallback((msg: string) => setModalMsg(msg), []);
@@ -7583,70 +7605,96 @@ function App() {
     }
   };
 
-  // Load suppliers data whenever the Suppliers tab is opened.
-  const loadSuppliersData = async (force = true) => {
+  // Load suppliers data whenever the Suppliers tab is opened. Loads are
+  // coalesced: repeated opens/invalidations reuse the in-flight load, and a
+  // forced reload requested mid-flight runs once after it instead of stacking
+  // duplicate full document/pool queries.
+  const loadSuppliersData = async (force = true): Promise<void> => {
     if (!force && isViewFresh("suppliers", "suppliers", SUPPLIERS_TTL_MS)) return;
-    setSuppliersLoading(true);
-    try {
-      let rows: any[];
-      let localRows: any[] = [];
-      let remoteRows: any[] = [];
+    if (suppliersLoadPromiseRef.current) {
+      if (force) suppliersReloadQueuedRef.current = true;
+      return suppliersLoadPromiseRef.current;
+    }
+    const run = (async () => {
+      setSuppliersLoading(true);
       try {
-        localRows = await invoke<HistoryEntry[]>("list_history", { search: "" });
-      } catch (e) {
-        console.error("list_history failed in suppliers", e);
-      }
-      if (authUser) {
+        let rows: any[];
+        let localRows: any[] = [];
+        let remoteRows: any[] = [];
         try {
-          remoteRows = await listSnapshotsRemote("");
+          localRows = await invoke<HistoryEntry[]>("list_history", { search: "" });
         } catch (e) {
-          console.error("listSnapshotsRemote failed in suppliers", e);
+          console.error("list_history failed in suppliers", e);
         }
-      }
-      // Merge remote + local on document label. A doc is identified by its
-      // serial (uniqueness is enforced on save), so a doc saved locally but
-      // not yet synced to the cloud still appears; a synced doc never doubles.
-      // Remote rows win so cross-device edits are preferred.
-      const seen = new Set<string>();
-      rows = [];
-      for (const r of [...remoteRows, ...localRows]) {
-        if (seen.has(r.label)) continue;
-        seen.add(r.label);
-        rows.push(r);
-      }
-      let pool: any[] = [];
-      try {
-        if (authUser) await syncPoolRemote();
-        pool = await invoke<any[]>("list_pool_supplier_rows");
-      } catch {}
-      const base = buildSuppliers(rows, pool);
-      // Manually-added suppliers (a saved name with no documents or pool rows
-      // of its own) are appended; a saved name also fills in a supplier that is
-      // otherwise unknown (has invoices by TAX ID but no name anywhere).
-      const meta = manualSuppliersRef.current;
-      const merged = base.map(s => (!s.name && !s.poolName && meta[s.taxId]) ? { ...s, name: meta[s.taxId] } : s);
-      for (const [taxId, supplierName] of Object.entries(meta)) {
-        if (!merged.some(s => s.taxId === taxId)) {
-          merged.push({
-            taxId,
-            name: supplierName || "",
-            poolName: "",
-            docCount: 0,
-            docs: [],
-            vat: [],
-            whtCert: false,
-            whtRate: null,
-            whtDocs: 0,
-            whtApplied: false,
-          });
+        if (authUser) {
+          try {
+            remoteRows = await listSnapshotsRemote("");
+          } catch (e) {
+            console.error("listSnapshotsRemote failed in suppliers", e);
+          }
         }
+        // Merge remote + local on document label. A doc is identified by its
+        // serial (uniqueness is enforced on save), so a doc saved locally but
+        // not yet synced to the cloud still appears; a synced doc never doubles.
+        // Remote rows win so cross-device edits are preferred.
+        const seen = new Set<string>();
+        rows = [];
+        for (const r of [...remoteRows, ...localRows]) {
+          if (seen.has(r.label)) continue;
+          seen.add(r.label);
+          rows.push(r);
+        }
+        let pool: any[] = [];
+        try {
+          if (authUser) {
+            suppliersSyncingInsideRef.current = true;
+            try {
+              await syncPoolRemote();
+            } finally {
+              suppliersSyncingInsideRef.current = false;
+            }
+          }
+          pool = await invoke<any[]>("list_pool_supplier_rows");
+        } catch {}
+        const base = buildSuppliers(rows, pool);
+        // Manually-added suppliers (a saved name with no documents or pool rows
+        // of its own) are appended; a saved name also fills in a supplier that is
+        // otherwise unknown (has invoices by TAX ID but no name anywhere).
+        const meta = manualSuppliersRef.current;
+        const merged = base.map(s => (!s.name && !s.poolName && meta[s.taxId]) ? { ...s, name: meta[s.taxId] } : s);
+        for (const [taxId, supplierName] of Object.entries(meta)) {
+          if (!merged.some(s => s.taxId === taxId)) {
+            merged.push({
+              taxId,
+              name: supplierName || "",
+              poolName: "",
+              docCount: 0,
+              docs: [],
+              vat: [],
+              whtCert: false,
+              whtRate: null,
+              whtDocs: 0,
+              whtApplied: false,
+            });
+          }
+        }
+        setSupplierData(merged);
+      } catch (e) {
+        console.error("suppliers load failed", e);
+      } finally {
+        setSuppliersLoading(false);
+        markViewLoaded("suppliers", "suppliers");
       }
-      setSupplierData(merged);
-    } catch (e) {
-      console.error("suppliers load failed", e);
+    })();
+    suppliersLoadPromiseRef.current = run;
+    try {
+      await run;
     } finally {
-      setSuppliersLoading(false);
-      markViewLoaded("suppliers", "suppliers");
+      if (suppliersLoadPromiseRef.current === run) suppliersLoadPromiseRef.current = null;
+      if (suppliersReloadQueuedRef.current) {
+        suppliersReloadQueuedRef.current = false;
+        await loadSuppliersData(true);
+      }
     }
   };
   // Re-sync the supplier directory + cert dates from the cloud and rebuild the
