@@ -6060,7 +6060,7 @@ function App() {
       setResultSearch("");
       setDraftNo((parsed.doc_serial ? null : snapshotDraftNo(parsed)));
       await recalc(parsed);
-      await reconcilePillsFromPool();
+      await reconcilePillsFromPool(targetLabel);
       await restoreClaimsFromDocument();
       await autoValidateAttachedInvoices();
       // Whatever the load auto-reconciled (pool claims, draft numbering) is the
@@ -6200,16 +6200,23 @@ function App() {
   // and owned by this document (or unowned). It never changes pool status, so
   // invoices stay used across documents. It also clears an old false pill when
   // the invoice is actually owned by another saved document.
-  const reconcilePillsFromPool = async () => {
+  const reconcilePillsFromPool = async (snapshotLabel = "") => {
     try {
       const doc = formRef.current;
       const entries = doc.import_entries ?? [];
       const list = await invoke<any[]>("list_invoice_pool_summary");
       const used = list.filter((p: any) => p.status === 'used');
       if (used.length === 0) return;
-      // A saved document's serial is its identity in the pool. Never let a
-      // reconciliation pass claim an invoice that is already owned elsewhere.
-      const serial = String(doc.doc_serial || draftLabel(doc.draft_no)).trim();
+      // A saved document's serial is its identity in the pool. Older claims may
+      // still carry the saved snapshot label or draft label instead, so accept
+      // every label this document has legitimately used.
+      const ownLabels = new Set<string>();
+      for (const candidate of [doc.doc_serial, snapshotLabel]) {
+        const s = String(candidate || "").trim();
+        if (s) ownLabels.add(s);
+      }
+      if (doc.draft_no) ownLabels.add(draftLabel(doc.draft_no));
+      if (ownLabels.size === 0) ownLabels.add(draftLabel(doc.draft_no));
       const sameSeller = (e: any, p: any) => {
         const es = String(e.seller_tax_id || "").trim();
         const ps = String(p.seller_tax_id || "").trim();
@@ -6228,7 +6235,7 @@ function App() {
       };
       const ownedByThisDocument = (p: any) => {
         const owner = String(p.used_by_label || "").trim();
-        return !owner || owner === serial;
+        return !owner || ownLabels.has(owner);
       };
       let changed = false;
       const updated = entries.map((e: any) => {
@@ -6238,15 +6245,27 @@ function App() {
           const row = poolRowForEntry(e);
           if (!row) return e;
           const owner = String(row.used_by_label || "").trim();
+          // Newer attachments intentionally use the same canonical service name
+          // as typed rows ("SELLER TAX ID: ...") and omit the invoice number.
+          // That format is authoritative; never detach it just because the
+          // claim carries an older document label or draft label.
+          const canonicalName = providerCodeCanonicalServiceName(row.seller_name, row.seller_tax_id, "").trim();
+          const normalizeServiceName = (s: string) => s.trim().replace(/\s+/g, " ").toUpperCase();
+          const hasCanonicalName = !!canonicalName &&
+            normalizeServiceName(String(e.service_name || "")) === normalizeServiceName(canonicalName);
+          const exactUuidMatch = !!String(row.uuid || "").trim() &&
+            String(e.attached_uuid || "").trim().toUpperCase() === String(row.uuid || "").trim().toUpperCase();
           // Existing false attachment: the pool row belongs to another saved
-          // document, and the service name only references a longer invoice
-          // number that happens to start with this id. Detach the pill but
-          // keep the legitimate expense line intact.
+          // document and this is only a weak legacy service-name match with no
+          // canonical-name or exact-UUID proof. Detach the pill but keep the
+          // legitimate expense line intact.
           if (
             owner &&
-            owner !== serial &&
+            !ownLabels.has(owner) &&
             e.service_name &&
-            !serviceNameContainsInvoice(e.service_name, row.invoice_id)
+            !serviceNameContainsInvoice(e.service_name, row.invoice_id) &&
+            !hasCanonicalName &&
+            !(exactUuidMatch && !canonicalName)
           ) {
             changed = true;
             const cleared = { ...e };
