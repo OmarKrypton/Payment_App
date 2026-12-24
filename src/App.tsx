@@ -7,7 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -6300,10 +6300,15 @@ function App() {
   // Re-check a claim in the cloud before writing it locally. The local pool can
   // be stale; a conditional claim prevents a restore from overwriting another
   // document's claim. If the cloud cannot be reached, keep the local claim and
-  // let the next sync reconcile it.
-  const claimRestoreRows = async (rows: any[], serial: string): Promise<any[]> => {
-    if (!authUser || rows.length === 0) return rows;
+  // let the next sync reconcile it. `remoteConfirmed` lists rows the cloud
+  // accepted so their just-enqueued pending claim can be acknowledged at once.
+  const claimRestoreRows = async (
+    rows: any[],
+    serial: string,
+  ): Promise<{ rows: any[]; remoteConfirmed: Set<string> }> => {
+    if (!authUser || rows.length === 0) return { rows, remoteConfirmed: new Set() };
     const allowed: any[] = [];
+    const remoteConfirmed = new Set<string>();
     for (const p of rows) {
       if (!p?.uuid) { allowed.push(p); continue; }
       // Already claimed by this document: nothing to re-check.
@@ -6312,14 +6317,23 @@ function App() {
         continue;
       }
       try {
-        if (await markPoolUsedRemoteIfFree(p.uuid, serial)) allowed.push(p);
-        else console.warn("restore claim skipped: cloud row is owned by another document", p.uuid, serial);
+        const outcome = await claimPoolInvoiceRemote(p.uuid, serial);
+        if (outcome === "conflict") {
+          console.warn("restore claim skipped: cloud row is owned by another document", p.uuid, serial);
+        } else {
+          allowed.push(p);
+          if (outcome === "claimed") remoteConfirmed.add(p.uuid);
+        }
       } catch (e) {
         console.error("restore claim remote check failed", p.uuid, e);
         allowed.push(p);
       }
     }
-    return allowed;
+    return { rows: allowed, remoteConfirmed };
+  };
+
+  const ackPendingPoolClaimLabel = async (uuid: string, label: string): Promise<void> => {
+    try { await invoke("ack_pool_claim_label", { uuid, usedByLabel: label }); } catch {}
   };
 
   const restoreClaimsFromDocument = async (): Promise<number> => {
@@ -6330,11 +6344,13 @@ function App() {
     if (keys.size === 0) return 0;
     let list: any[] = [];
     try { list = await invoke<any[]>("list_invoice_pool_summary"); } catch { return 0; }
-    const toClaim = await claimRestoreRows(resolveRestoreRows([...keys], list, serial), serial);
+    const claim = await claimRestoreRows(resolveRestoreRows([...keys], list, serial), serial);
+    const toClaim = claim.rows;
     if (toClaim.length === 0) return 0;
     try {
       await invoke("mark_pool_invoices_used", { ids: toClaim.map((p: any) => p.id), snapshotId: 0, snapshotLabel: serial });
     } catch {}
+    for (const uuid of claim.remoteConfirmed) await ackPendingPoolClaimLabel(uuid, serial);
     try { await loadPool(); } catch {}
     return toClaim.length;
   };
@@ -6381,11 +6397,13 @@ function App() {
     let list: any[] = [];
     try { list = await invoke<any[]>("list_invoice_pool_summary"); } catch { return 0; }
     for (const doc of docs) {
-      const toClaim = await claimRestoreRows(resolveRestoreRows([...doc.keys], list, doc.serial), doc.serial);
+      const claim = await claimRestoreRows(resolveRestoreRows([...doc.keys], list, doc.serial), doc.serial);
+      const toClaim = claim.rows;
       if (toClaim.length === 0) continue;
       scanned += toClaim.length;
       try {
         await invoke("mark_pool_invoices_used", { ids: toClaim.map((p: any) => p.id), snapshotId: 0, snapshotLabel: doc.serial });
+        for (const uuid of claim.remoteConfirmed) await ackPendingPoolClaimLabel(uuid, doc.serial);
         // Keep the in-memory pool snapshot current so a later document in this
         // loop cannot claim the same invoice before the pull refresh.
         for (const p of toClaim) {
@@ -6479,6 +6497,51 @@ function App() {
     return poolUploadDrainPromiseRef.current;
   };
 
+  // Deliver local claims that were not confirmed by an immediate conditional
+  // cloud update (offline/logged-out attach, upload race, transient error).
+  // Claims stay guarded on the cloud side, so a stale device never steals a
+  // document's claim. A missing cloud row remains queued until the upload
+  // outbox creates it; a conflicting owner clears only the pending entry.
+  const drainPendingPoolClaims = async (): Promise<{ ok: boolean; pushed: number; error?: string }> => {
+    if (!authUser || !dbReady) return { ok: true, pushed: 0 };
+    let pushed = 0;
+    try {
+      while (true) {
+        const pending = await invoke<{ uuid: string; version: number; used_by_label: string }[]>(
+          "pending_pool_claims",
+          { limit: 500 },
+        );
+        if (!pending || pending.length === 0) break;
+        const ackRefs: { uuid: string; version: number }[] = [];
+        let missing = 0;
+        for (const c of pending) {
+          const label = String(c.used_by_label || "").trim();
+          if (!label) {
+            ackRefs.push({ uuid: c.uuid, version: c.version });
+            continue;
+          }
+          const outcome = await claimPoolInvoiceRemote(c.uuid, label);
+          if (outcome === "missing") {
+            missing += 1;
+            continue;
+          }
+          if (outcome === "claimed") pushed += 1;
+          ackRefs.push({ uuid: c.uuid, version: c.version });
+        }
+        if (ackRefs.length > 0) {
+          await invoke("ack_pool_claims", { refs: ackRefs });
+        }
+        // Resolved rows were removed above. Stop instead of spinning on rows
+        // whose cloud copy has not arrived yet.
+        if (ackRefs.length === 0 || missing > 0) break;
+      }
+      return { ok: true, pushed };
+    } catch (e: any) {
+      console.error("pending pool claim upload failed", e);
+      return { ok: false, pushed, error: `claim: ${e?.message || e}` };
+    }
+  };
+
   // Bidirectional pool sync: pull the cloud pool into local SQLite AND push any
   // local-only invoices up to Supabase. Runs on login/session-restore and when
   // the pool modal opens, so invoices imported on one device (even while logged
@@ -6510,6 +6573,12 @@ function App() {
       // Push locally queued imports/edits first so the metadata pull below sees
       // them as cloud rows instead of treating them as local-only duplicates.
       await drainPoolUploadQueue();
+      const claimDrain = await drainPendingPoolClaims();
+      if (!claimDrain.ok) {
+        info.error = claimDrain.error || "claim upload failed";
+        return;
+      }
+      info.pushed += claimDrain.pushed;
       // 0) Retry explicit local unclaims first. They are conditional on the
       //    label that owned the claim, so a newer claim from another device is
       //    never cleared. Rows whose retry still fails are excluded from the
@@ -6529,6 +6598,160 @@ function App() {
           }
         }
         persistPendingPoolUnclaims(remaining);
+      }
+      // Incremental sync is additive: detect the delta schema once. Without
+      // the migration (or before the first baseline cursor exists) the proven
+      // full reconciliation below runs exactly as before.
+      let deltaReady = false;
+      let storedCursor: number | null = null;
+      let baselineCursor: number | null = null;
+      if (authUser && dbReady) {
+        deltaReady = await ensurePoolDeltaSchema();
+        if (deltaReady) {
+          storedCursor = await invoke<number | null>("get_pool_sync_cursor");
+          const serverCursor = await poolRemoteDeltaCursor();
+          if (storedCursor !== null && storedCursor !== undefined && storedCursor <= serverCursor) {
+            // Delta path: only fetch change events after the last applied
+            // cursor, plus drain local outboxes above. No whole-pool metadata
+            // scan is issued on every sync.
+            let cursor = storedCursor;
+            let pulledCount = 0;
+            info.local = await invoke<number>("count_pool_invoices");
+            // Retry local delete requests that never reached the cloud. Unlike
+            // the legacy path this does not need the whole remote metadata map.
+            const deleteRequests = await invoke<any[]>("list_pool_delete_requests");
+            for (const d of deleteRequests) {
+              if (!d?.uuid || isPoolDeletedRow(d) || !d.delete_requested_at) continue;
+              try {
+                await requestPoolDeleteRemote(d.uuid);
+                info.pushed += 1;
+              } catch (e: any) {
+                console.error("retry pool delete request failed", d.uuid, e);
+                unclaimBlocked.add(d.uuid);
+                info.error = `delete request: ${e?.message || e}`;
+              }
+            }
+            while (true) {
+              const events = await listPoolRemoteDelta(cursor, 500);
+              if (events.length === 0) break;
+              // A UUID whose local unclaim/delete retry is still blocked must
+              // not be overwritten by an older cloud event. Stop just before
+              // the first blocked event so its seq is retried next sync.
+              const firstBlocked = events.findIndex((ev) => unclaimBlocked.has(ev.uuid.trim()));
+              if (firstBlocked === 0) break;
+              const usable = firstBlocked > 0 ? events.slice(0, firstBlocked) : events;
+              const lastSeq = usable[usable.length - 1].seq;
+              const latest = new Map<string, { op: string; uuid: string }>();
+              for (const ev of usable) {
+                const u = ev.uuid.trim();
+                if (!u) continue;
+                latest.set(u, { op: ev.op, uuid: u });
+              }
+              // Always apply the events of one UUID in their final order:
+              // hard-delete (or upsert) based on the latest operation in range.
+              for (const item of latest.values()) {
+                if (item.op !== "delete") continue;
+                try {
+                  await invoke("delete_pool_invoice_by_uuid", { uuid: item.uuid });
+                  pulledCount += 1;
+                } catch (e) {
+                  console.error("apply pool delta delete failed", item.uuid, e);
+                  throw e;
+                }
+              }
+              const upsertUuids = [...latest.values()].filter((x) => x.op === "upsert").map((x) => x.uuid);
+              let fetched: any[] = [];
+              if (upsertUuids.length > 0) fetched = await listPoolRemoteByIds(upsertUuids);
+              if (fetched.length > 0) {
+                const tombstones = fetched.filter(isPoolDeletedRow);
+                if (tombstones.length > 0) {
+                  const localNow = await invoke<any[]>("list_invoice_pool_summary");
+                  const localByUuid = new Map(localNow.map((l: any) => [l.uuid, l]));
+                  for (const r of tombstones) {
+                    const direct = r.uuid ? localByUuid.get(r.uuid) : undefined;
+                    const locals = direct
+                      ? [direct]
+                      : localNow.filter((l: any) =>
+                          (isSyntheticPoolUuid(l.uuid) || isSyntheticPoolUuid(r.uuid)) &&
+                          l.invoice_id === r.invoice_id &&
+                          (l.seller_tax_id || "") === (r.seller_tax_id || "")
+                        );
+                    for (const local of locals) {
+                      try { await invoke("delete_pool_invoice", { id: local.id }); }
+                      catch (e) { console.error("delete tombstoned pool invoice failed", r.uuid, e); throw e; }
+                    }
+                    pulledCount += 1;
+                  }
+                }
+                const mapped = fetched.filter((r: any) => !isPoolDeletedRow(r)).map((r: any) => ({
+                  invoice_id: r.invoice_id,
+                  uuid: r.uuid || "",
+                  seller_tax_id: r.seller_tax_id || "",
+                  seller_name: r.seller_name || "",
+                  buyer_tax_id: r.buyer_tax_id || "",
+                  buyer_name: r.buyer_name || "",
+                  issue_date: r.issue_date || "",
+                  currency: r.currency || "",
+                  net_amount: r.net_amount || 0,
+                  total_vat: r.total_vat || 0,
+                  total_wht: r.total_wht || 0,
+                  grand_total: r.grand_total || 0,
+                  lines_json: r.lines_json || "[]",
+                  raw_xml: r.raw_xml || "",
+                  file_name: r.file_name || "",
+                  ...(r.doc_status ? { doc_status: r.doc_status } : {}),
+                  ...(r.credit_target_uuid !== undefined && r.credit_target_uuid !== null
+                    ? { credit_target_uuid: String(r.credit_target_uuid) }
+                    : {}),
+                  exchange_rate: r.exchange_rate || 0,
+                  doc_kind: r.doc_kind || "",
+                  references_json: r.references_json || "",
+                  status: r.status || "available",
+                  used_by_snapshot_id: null,
+                  used_by_label: r.used_by_label || "",
+                  delete_requested_at: r.delete_requested_at || null,
+                  delete_requested_by: r.delete_requested_by || "",
+                  created_at: r.created_at || new Date().toISOString(),
+                }));
+                const PAGE = 100;
+                for (let i = 0; i < mapped.length; i += PAGE) {
+                  const chunk = mapped.slice(i, i + PAGE);
+                  try {
+                    await invoke("sync_pool_from_remote_batch", { invoices: chunk });
+                    pulledCount += chunk.length;
+                  } catch (e) {
+                    console.error("pool delta apply failed", e);
+                    throw e;
+                  }
+                }
+              }
+              cursor = lastSeq;
+              await invoke("set_pool_sync_cursor", { cursor });
+              if (firstBlocked > 0) break; // retry the blocked event next sync
+            }
+            info.pulled = pulledCount;
+            const cleaned = await invoke<number>("clean_unlabelled_claims");
+            if (cleaned > 0) {
+              info.pulled += cleaned;
+              console.log(`downgraded ${cleaned} unlabelled claims to available`);
+            }
+            try {
+              const remoteCleaned = await cleanUnlabelledClaimsRemote();
+              if (remoteCleaned > 0) info.pulled += remoteCleaned;
+            } catch (e) { console.error("clean remote claims failed", e); }
+            try { info.cloud = await countPoolRemote(); } catch { /* non-fatal display value */ }
+            return;
+          }
+          if (storedCursor !== null && storedCursor !== undefined && storedCursor > serverCursor) {
+            // The server log was reset/recreated; no cursor means "full
+            // reconcile and re-establish a safe baseline" below.
+            await invoke("set_pool_sync_cursor", { cursor: null });
+          }
+          // Capture the log position BEFORE the full reconciliation. Changes
+          // made while the reconciliation runs have seq greater than this and
+          // are replayed by the next delta sync, closing the race window.
+          baselineCursor = serverCursor;
+        }
       }
       // 1) Push local invoices up, but only when safe:
       //    - invoice not yet in the cloud (local-only import), or
@@ -6596,7 +6819,7 @@ function App() {
       if (conflicts > 0) {
         console.warn(`pool sync: ${conflicts} claim conflict(s); keeping the cloud claim`);
       }
-      let pushed = 0;
+      let pushed = claimDrain.pushed;
       let pushFailed = false;
       // Re-send delete requests that were made locally but never reached the
       // cloud (e.g. an offline request). Without this, the pull would see the
@@ -6808,6 +7031,12 @@ function App() {
       for (const u of unlabelledRemote) {
         try { await markPoolAvailableRemoteIfOwner(u.uuid, ""); }
         catch (e) { console.error("clean remote claims failed", u.uuid, e); }
+      }
+      // Establish the delta cursor only after a clean full reconciliation.
+      // The pre-reconciliation cursor intentionally replays anything that
+      // changed concurrently (including this sync's own pushes) next time.
+      if (deltaReady && baselineCursor !== null && baselineCursor !== undefined && !info.error) {
+        await invoke("set_pool_sync_cursor", { cursor: baselineCursor });
       }
     } catch (e) {
       console.error("sync remote pool failed", e);
@@ -7845,9 +8074,15 @@ function App() {
     for (const p of rows) {
       if (!p?.uuid) continue;
       try {
-        if (!await markPoolUsedRemoteIfFree(p.uuid, serial)) {
+        const outcome = await claimPoolInvoiceRemote(p.uuid, serial);
+        if (outcome === "conflict") {
           console.warn("attach claim skipped: cloud row is owned by another document", p.uuid);
+          await ackPendingPoolClaimLabel(p.uuid, serial);
+        } else if (outcome === "claimed") {
+          await ackPendingPoolClaimLabel(p.uuid, serial);
         }
+        // "missing": keep the pending local claim; after the outbox uploads
+        // this row, the next sync will conditionally claim it in the cloud.
       } catch (e) {
         console.error("attach claim remote update failed", p.uuid, e);
       }

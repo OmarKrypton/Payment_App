@@ -447,6 +447,62 @@ fn fail_pool_uploads(state: tauri::State<'_, DbState>, failures: Vec<history::Po
     history::fail_pool_uploads(conn, &failures)
 }
 
+#[tauri::command(async)]
+fn pending_pool_claims(state: tauri::State<'_, DbState>, limit: i64) -> Result<Vec<history::QueuedPoolClaim>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::pending_pool_claims(conn, limit)
+}
+
+#[tauri::command(async)]
+fn ack_pool_claims(state: tauri::State<'_, DbState>, refs: Vec<history::PoolClaimRef>) -> Result<usize, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::ack_pool_claims(conn, &refs)
+}
+
+#[tauri::command(async)]
+fn ack_pool_claim_label(state: tauri::State<'_, DbState>, uuid: String, used_by_label: String) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::ack_pool_claim_label(conn, &uuid, &used_by_label)
+}
+
+#[tauri::command(async)]
+fn get_pool_sync_cursor(state: tauri::State<'_, DbState>) -> Result<Option<i64>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::get_pool_sync_cursor(conn)
+}
+
+#[tauri::command(async)]
+fn set_pool_sync_cursor(state: tauri::State<'_, DbState>, cursor: Option<i64>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::set_pool_sync_cursor(conn, cursor)
+}
+
+#[tauri::command(async)]
+fn delete_pool_invoice_by_uuid(state: tauri::State<'_, DbState>, uuid: String) -> Result<usize, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::delete_pool_invoice_by_uuid(conn, &uuid)
+}
+
+#[tauri::command(async)]
+fn count_pool_invoices(state: tauri::State<'_, DbState>) -> Result<i64, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::count_pool_invoices(conn)
+}
+
+#[tauri::command(async)]
+fn list_pool_delete_requests(state: tauri::State<'_, DbState>) -> Result<Vec<history::PoolDeleteRequestRow>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::list_pool_delete_requests(conn)
+}
+
 #[tauri::command]
 fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json: String) -> Result<Vec<eta_xml::ValidationResult>, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
@@ -832,6 +888,14 @@ pub fn run() {
             pending_pool_upload_count,
             ack_pool_uploads,
             fail_pool_uploads,
+            pending_pool_claims,
+            ack_pool_claims,
+            ack_pool_claim_label,
+            get_pool_sync_cursor,
+            set_pool_sync_cursor,
+            delete_pool_invoice_by_uuid,
+            count_pool_invoices,
+            list_pool_delete_requests,
             pool_import::start_pool_import,
             pool_import::cancel_pool_import,
             validate_from_pool,

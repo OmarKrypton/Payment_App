@@ -370,6 +370,96 @@ function poolSelect(colsBase: string): string {
   return cloudHasCompactPool ? `${withCredit}, exchange_rate, doc_kind, references_json` : withCredit;
 }
 
+// Incremental sync objects (additive migration supabase/pool_delta_sync.sql).
+// Until the migration is applied, every sync path falls back to the existing
+// full reconciliation; old app versions ignore the added objects.
+let cloudHasPoolDelta = true;
+let poolDeltaChecked = false;
+
+function isMissingPoolDeltaError(e: any): boolean {
+  const code = String(e?.code || "");
+  if (code === "42P01" || code === "42703" || code === "PGRST204" || code === "PGRST205") return true;
+  const msg = String(e?.message || e || "");
+  return /(pool_sync_log|sync_rev)/i.test(msg) &&
+    /(does not exist|schema cache|column|relation)/i.test(msg);
+}
+
+export async function ensurePoolDeltaSchema(): Promise<boolean> {
+  if (poolDeltaChecked) return cloudHasPoolDelta;
+  const logProbe = await supabase.from("pool_sync_log").select("seq").limit(1);
+  if (logProbe.error) {
+    if (isMissingPoolDeltaError(logProbe.error)) {
+      cloudHasPoolDelta = false;
+      poolDeltaChecked = true;
+      return false;
+    }
+    throw logProbe.error;
+  }
+  const revProbe = await supabase.from("pool_invoices").select("sync_rev").limit(1);
+  if (revProbe.error) {
+    if (isMissingPoolDeltaError(revProbe.error)) {
+      cloudHasPoolDelta = false;
+      poolDeltaChecked = true;
+      return false;
+    }
+    throw revProbe.error;
+  }
+  poolDeltaChecked = true;
+  return cloudHasPoolDelta;
+}
+
+export interface PoolSyncEventRow {
+  seq: number;
+  uuid: string;
+  op: "upsert" | "delete";
+}
+
+/** Current server log position (0 when the log is empty or not migrated). */
+export async function poolRemoteDeltaCursor(): Promise<number> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { data, error } = await supabase
+    .from("pool_sync_log")
+    .select("seq")
+    .order("seq", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return Number(data?.seq || 0);
+}
+
+/**
+ * Fetch change events strictly after `afterSeq`, oldest first. Each event only
+ * names a uuid; the caller fetches current authoritative rows for upserts or
+ * removes the local copy for deletes.
+ */
+export async function listPoolRemoteDelta(afterSeq: number, limit = 500): Promise<PoolSyncEventRow[]> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { data, error } = await supabase
+    .from("pool_sync_log")
+    .select("seq, uuid, op")
+    .gt("seq", afterSeq)
+    .order("seq", { ascending: true })
+    .limit(Math.max(1, Math.min(2000, limit)));
+  if (error) throw error;
+  return (data || []).map((r: any) => ({
+    seq: Number(r.seq),
+    uuid: String(r.uuid || ""),
+    op: r.op === "delete" ? "delete" : "upsert",
+  }));
+}
+
+export async function countPoolRemote(): Promise<number> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { count, error } = await supabase
+    .from("pool_invoices")
+    .select("uuid", { count: "exact", head: true });
+  if (error) throw error;
+  return Number(count || 0);
+}
+
 export async function listPoolRemote(): Promise<PoolInvoiceRow[]> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
@@ -414,23 +504,49 @@ export async function listPoolRemoteByIds(uuids: string[]): Promise<PoolInvoiceR
   if (uuids.length === 0) return [];
   const PAGE = 150;
   const all: PoolInvoiceRow[] = [];
-  const COLS = "id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, file_name, status, used_by_label, delete_requested_at, delete_requested_by, created_at";
-  for (let i = 0; i < uuids.length; i += PAGE) {
-    const chunk = uuids.slice(i, i + PAGE);
+  const baseCols = "id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, file_name, status, used_by_label, delete_requested_at, delete_requested_by, created_at";
+  // Compact rows carry the extracted fields and no raw_xml; legacy projects
+  // still need raw_xml to derive currencies/doc kinds on other devices.
+  const COLS = cloudHasCompactPool ? baseCols : `${baseCols}, raw_xml`;
+  const clean = Array.from(new Set(uuids.map((u) => String(u || "").trim()).filter(Boolean)));
+  const chunks: string[][] = [];
+  for (let i = 0; i < clean.length; i += PAGE) chunks.push(clean.slice(i, i + PAGE));
+  const results: PoolInvoiceRow[][] = chunks.map(() => []);
+
+  const runChunk = async (chunk: string[]): Promise<PoolInvoiceRow[]> => {
     const run = (cols: string) =>
-    supabase
-      .from("pool_invoices")
-      .select(cols)
-      .in("uuid", chunk)
-      .order("created_at", { ascending: false });
-  let res: any = await run(poolSelect(COLS));
-  if (res.error && cloudHasDocStatus && isMissingDocStatusError(res.error)) {
-    cloudHasDocStatus = false;
-    res = await run(poolSelect(COLS));
-  }
-  if (res.error) throw res.error;
-  if (res.data) all.push(...(res.data as PoolInvoiceRow[]));
-  }
+      supabase
+        .from("pool_invoices")
+        .select(cols)
+        .in("uuid", chunk)
+        .order("created_at", { ascending: false });
+    let res: any = await run(poolSelect(COLS));
+    if (res.error && cloudHasDocStatus && isMissingDocStatusError(res.error)) {
+      cloudHasDocStatus = false;
+      res = await run(poolSelect(COLS));
+    }
+    if (res.error) throw res.error;
+    return (res.data || []) as PoolInvoiceRow[];
+  };
+
+  const CONCURRENCY = 4;
+  let next = 0;
+  let firstError: any = null;
+  const worker = async () => {
+    while (!firstError) {
+      const i = next++;
+      if (i >= chunks.length) return;
+      try {
+        results[i] = await runChunk(chunks[i]);
+      } catch (e) {
+        if (!firstError) firstError = e;
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, () => worker()));
+  if (firstError) throw firstError;
+  for (const part of results) all.push(...part);
   return all;
 }
 
@@ -710,15 +826,18 @@ export async function markPoolAvailableRemoteIfOwner(uuid: string, usedByLabel: 
   return (data?.length ?? 0) > 0;
 }
 
+export type PoolClaimOutcome = "claimed" | "conflict" | "missing";
+
 /**
  * Claim an invoice only when it is still available (or already claimed by the
- * same document). Returns false when another document owns the cloud row, so a
- * stale local pool can never steal a claim.
+ * same document), distinguishing a missing cloud row from a conflicting owner.
+ * The local pending-claim queue uses this distinction to retry after upload
+ * instead of dropping a claim for an invoice that has not reached the cloud.
  */
-export async function markPoolUsedRemoteIfFree(uuid: string, usedByLabel: string): Promise<boolean> {
+export async function claimPoolInvoiceRemote(uuid: string, usedByLabel: string): Promise<PoolClaimOutcome> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
-  if (!uuid) return false;
+  if (!uuid) return "missing";
   const available = await supabase
     .from("pool_invoices")
     .update({ status: "used", used_by_label: usedByLabel })
@@ -726,35 +845,67 @@ export async function markPoolUsedRemoteIfFree(uuid: string, usedByLabel: string
     .eq("status", "available")
     .select("uuid");
   if (available.error) throw available.error;
-  if ((available.data?.length ?? 0) > 0) return true;
-  const mine = await supabase
-    .from("pool_invoices")
-    .update({ status: "used", used_by_label: usedByLabel })
-    .eq("uuid", uuid)
-    .eq("used_by_label", usedByLabel)
-    .select("uuid");
-  if (mine.error) throw mine.error;
-  if ((mine.data?.length ?? 0) > 0) return true;
-  // A "used" row with no label is not a real claim (the serial links the
-  // invoice to a document); it may be taken over by a valid local claim.
-  const orphan = await supabase
-    .from("pool_invoices")
-    .update({ status: "used", used_by_label: usedByLabel })
-    .eq("uuid", uuid)
-    .eq("status", "used")
-    .eq("used_by_label", "")
-    .select("uuid");
-  if (orphan.error) throw orphan.error;
-  if ((orphan.data?.length ?? 0) > 0) return true;
-  // Neither available, ours, nor an orphaned claim. Distinguish "not uploaded
-  // yet" (allow the local claim; the next sync will insert it) from a conflict.
+  if ((available.data?.length ?? 0) > 0) return "claimed";
+  // Read the current owner once instead of issuing one update per possible
+  // state (not uploaded yet, already ours, orphaned claim with no serial, or
+  // another document's claim).
   const { data: row, error } = await supabase
     .from("pool_invoices")
-    .select("uuid")
+    .select("uuid, status, used_by_label")
     .eq("uuid", uuid)
     .maybeSingle();
   if (error) throw error;
-  return !row;
+  if (!row) return "missing";
+  const currentStatus = String(row.status || "available");
+  const currentOwner = String(row.used_by_label || "").trim();
+  const wantedOwner = usedByLabel.trim();
+  if (currentStatus === "used" && currentOwner === wantedOwner) return "claimed";
+  // A "used" row with no label is not a real claim (the serial links the
+  // invoice to a document); a valid local claim may take it over.
+  if (currentStatus === "used" && currentOwner === "") {
+    const orphan = await supabase
+      .from("pool_invoices")
+      .update({ status: "used", used_by_label: usedByLabel })
+      .eq("uuid", uuid)
+      .eq("status", "used")
+      .eq("used_by_label", "")
+      .select("uuid");
+    if (orphan.error) throw orphan.error;
+    if ((orphan.data?.length ?? 0) > 0) return "claimed";
+    return "conflict";
+  }
+  if (currentStatus === "available") {
+    // The earlier guarded update matched no row, yet the row is available now
+    // (concurrent release between the two requests): return conflict/missing?
+    // Retrying the guarded claim would be safe, but treat it as conflict and
+    // let the next delta pull/sync retry rather than looping here.
+    return "conflict";
+  }
+  return "conflict";
+}
+
+/**
+ * Claim an invoice only when it is still available (or already claimed by the
+ * same document). Returns false when another document owns the cloud row, so a
+ * stale local pool can never steal a claim. Kept for existing callers; new
+ * flows that need to distinguish an unuploaded row use `claimPoolInvoiceRemote`.
+ */
+export async function markPoolUsedRemoteIfFree(uuid: string, usedByLabel: string): Promise<boolean> {
+  return (await claimPoolInvoiceRemote(uuid, usedByLabel)) !== "conflict";
+}
+
+/** Clear meaningless "used with no serial" claims across the cloud in one pass. */
+export async function cleanUnlabelledClaimsRemote(): Promise<number> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { data, error } = await supabase
+    .from("pool_invoices")
+    .update({ status: "available", used_by_label: "" })
+    .eq("status", "used")
+    .eq("used_by_label", "")
+    .select("uuid");
+  if (error) throw error;
+  return data?.length ?? 0;
 }
 
 // Soft-delete marker kept in the existing delete-request columns. Other

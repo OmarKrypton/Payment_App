@@ -433,7 +433,19 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_pool_upload_queue_order
-            ON pool_upload_queue(updated_at);",
+            ON pool_upload_queue(updated_at);
+        CREATE TABLE IF NOT EXISTS pool_pending_claims (
+            uuid TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            used_by_label TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pool_pending_claims_order
+            ON pool_pending_claims(updated_at);
+        CREATE TABLE IF NOT EXISTS pool_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
     )
     .map_err(|e| e.to_string())?;
     // These repairs used to run one statement per row in autocommit mode. On
@@ -953,6 +965,144 @@ pub fn enqueue_pool_upload(conn: &Connection, uuid: &str) -> Result<(), String> 
         params![uuid, now],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remember a local claim until it has been conditionally accepted/rejected by
+/// the cloud. This is deliberately separate from the upload outbox: claims use
+/// guarded updates (`status=available` or same label) so a stale device can
+/// never overwrite another document's claim, and a claim made while logged out
+/// is retried after the next sign-in.
+fn enqueue_pool_claim(conn: &Connection, uuid: &str, used_by_label: &str) -> Result<(), String> {
+    let uuid = uuid.trim();
+    if uuid.is_empty() {
+        return Ok(());
+    }
+    let now = queue_timestamp();
+    conn.execute(
+        "INSERT INTO pool_pending_claims (uuid, version, used_by_label, updated_at)
+         VALUES (?1, 1, ?2, ?3)
+         ON CONFLICT(uuid) DO UPDATE SET
+            version = version + 1,
+            used_by_label = excluded.used_by_label,
+            updated_at = excluded.updated_at",
+        params![uuid, used_by_label.trim(), now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueuedPoolClaim {
+    pub uuid: String,
+    pub version: i64,
+    pub used_by_label: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PoolClaimRef {
+    pub uuid: String,
+    pub version: i64,
+}
+
+pub fn pending_pool_claims(conn: &Connection, limit: i64) -> Result<Vec<QueuedPoolClaim>, String> {
+    let limit = limit.max(1).min(2000);
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.uuid, c.version, c.used_by_label
+             FROM pool_pending_claims c
+             JOIN eta_invoices e ON e.uuid = c.uuid
+             WHERE e.status = 'used' AND TRIM(COALESCE(e.used_by_label, '')) <> ''
+               AND TRIM(c.used_by_label) <> ''
+             ORDER BY c.updated_at ASC, c.uuid ASC LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(QueuedPoolClaim {
+                uuid: r.get(0)?,
+                version: r.get(1)?,
+                used_by_label: r.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Version-guarded ack: a newer claim made while the request was in flight
+/// keeps its queued entry and is never silently dropped.
+pub fn ack_pool_claims(conn: &Connection, refs: &[PoolClaimRef]) -> Result<usize, String> {
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<usize, String> {
+        let mut stmt = conn
+            .prepare("DELETE FROM pool_pending_claims WHERE uuid = ?1 AND version = ?2")
+            .map_err(|e| e.to_string())?;
+        let mut n = 0usize;
+        for r in refs {
+            n += stmt
+                .execute(params![r.uuid, r.version])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(n)
+    })();
+    match result {
+        Ok(n) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Clear a pending claim after an immediate conditional cloud claim already
+/// succeeded/conflicted with the same label. Matching by label preserves a
+/// newer edit if the user changed the claim while the request was in flight.
+pub fn ack_pool_claim_label(conn: &Connection, uuid: &str, used_by_label: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM pool_pending_claims WHERE uuid = ?1 AND used_by_label = ?2",
+        params![uuid.trim(), used_by_label.trim()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_pool_sync_cursor(conn: &Connection) -> Result<Option<i64>, String> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM pool_sync_state WHERE key = 'delta_cursor'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(value.and_then(|v| v.trim().parse::<i64>().ok()))
+}
+
+pub fn set_pool_sync_cursor(conn: &Connection, cursor: Option<i64>) -> Result<(), String> {
+    match cursor {
+        Some(cursor) => {
+            conn.execute(
+                "INSERT INTO pool_sync_state (key, value) VALUES ('delta_cursor', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![cursor.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        None => {
+            conn.execute("DELETE FROM pool_sync_state WHERE key = 'delta_cursor'", [])
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -1745,28 +1895,47 @@ pub fn list_pool_summary(conn: &Connection) -> Result<Vec<PoolInvoiceSummary>, S
 }
 
 pub fn mark_invoice_used(conn: &Connection, id: i64, snapshot_id: i64, snapshot_label: &str) -> Result<(), String> {
+    let uuid: Option<String> = conn
+        .query_row("SELECT uuid FROM eta_invoices WHERE id = ?1", params![id], |r| r.get(0))
+        .ok();
     conn.execute(
         "UPDATE eta_invoices SET status = 'used', used_by_snapshot_id = ?1, used_by_label = ?2 WHERE id = ?3",
         params![snapshot_id, snapshot_label, id],
     ).map_err(|e| e.to_string())?;
+    if let Some(uuid) = uuid {
+        enqueue_pool_claim(conn, &uuid, snapshot_label)?;
+    }
     Ok(())
 }
 
 pub fn mark_invoices_used(conn: &Connection, ids: &[i64], snapshot_id: i64, snapshot_label: &str) -> Result<(), String> {
     for id in ids {
+        let uuid: Option<String> = conn
+            .query_row("SELECT uuid FROM eta_invoices WHERE id = ?1", params![id], |r| r.get(0))
+            .ok();
         conn.execute(
             "UPDATE eta_invoices SET status = 'used', used_by_snapshot_id = ?1, used_by_label = ?2 WHERE id = ?3",
             params![snapshot_id, snapshot_label, id],
         ).map_err(|e| e.to_string())?;
+        if let Some(uuid) = uuid {
+            enqueue_pool_claim(conn, &uuid, snapshot_label)?;
+        }
     }
     Ok(())
 }
 
 pub fn mark_invoice_available(conn: &Connection, id: i64) -> Result<(), String> {
+    let uuid: Option<String> = conn
+        .query_row("SELECT uuid FROM eta_invoices WHERE id = ?1", params![id], |r| r.get(0))
+        .ok();
     conn.execute(
         "UPDATE eta_invoices SET status = 'available', used_by_snapshot_id = NULL, used_by_label = '' WHERE id = ?1",
         params![id],
     ).map_err(|e| e.to_string())?;
+    if let Some(uuid) = uuid {
+        conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1774,11 +1943,20 @@ pub fn mark_invoice_available(conn: &Connection, id: i64) -> Result<(), String> 
 /// without a serial is meaningless (the serial is what links the invoice to a
 /// document), so such rows must not linger as "used".
 pub fn clean_unlabelled_claims(conn: &Connection) -> Result<usize, String> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE eta_invoices SET status = 'available', used_by_snapshot_id = NULL, used_by_label = ''
          WHERE status = 'used' AND (used_by_label IS NULL OR used_by_label = '')",
         [],
-    ).map_err(|e| e.to_string())
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM pool_pending_claims
+         WHERE uuid IN (
+             SELECT uuid FROM eta_invoices
+             WHERE status <> 'used' OR TRIM(COALESCE(used_by_label, '')) = ''
+         )",
+        [],
+    ).map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 pub fn delete_from_pool(conn: &Connection, id: i64) -> Result<(), String> {
@@ -1790,8 +1968,41 @@ pub fn delete_from_pool(conn: &Connection, id: i64) -> Result<(), String> {
     if let Some(uuid) = uuid {
         conn.execute("DELETE FROM pool_upload_queue WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Apply a cloud hard-delete event to the local copy. Everything queued for
+/// that uuid is discarded in the same transaction so a deleted cloud invoice
+/// cannot be silently re-uploaded or re-claimed by a later sync.
+pub fn delete_pool_invoice_by_uuid(conn: &Connection, uuid: &str) -> Result<usize, String> {
+    let uuid = uuid.trim();
+    if uuid.is_empty() {
+        return Ok(0);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<usize, String> {
+        conn.execute("DELETE FROM eta_invoices WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+        let removed = conn.changes() as usize;
+        conn.execute("DELETE FROM pool_upload_queue WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+        Ok(removed)
+    })();
+    match result {
+        Ok(n) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 pub fn request_pool_delete(conn: &Connection, id: i64, requested_by: &str) -> Result<(), String> {
@@ -2052,6 +2263,47 @@ pub fn pending_pool_upload_count(conn: &Connection) -> Result<i64, String> {
     ).map_err(|e| e.to_string())
 }
 
+pub fn count_pool_invoices(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT COUNT(*) FROM eta_invoices", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PoolDeleteRequestRow {
+    pub id: i64,
+    pub uuid: String,
+    pub delete_requested_at: String,
+    pub delete_requested_by: String,
+}
+
+/// Pending local delete requests (including admin tombstones), without loading
+/// the whole summary list just to retry their cloud write.
+pub fn list_pool_delete_requests(conn: &Connection) -> Result<Vec<PoolDeleteRequestRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, uuid, delete_requested_at, COALESCE(delete_requested_by, '')
+             FROM eta_invoices
+             WHERE delete_requested_at IS NOT NULL AND delete_requested_at <> ''
+             ORDER BY delete_requested_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PoolDeleteRequestRow {
+                id: r.get(0)?,
+                uuid: r.get(1)?,
+                delete_requested_at: r.get(2)?,
+                delete_requested_by: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolPageQuery {
@@ -2268,6 +2520,81 @@ mod pool_supersede_tests {
         assert_eq!(pending_pool_upload_count(&conn).unwrap(), 1);
         delete_from_pool(&conn, id).unwrap();
         assert_eq!(pending_pool_upload_count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn pending_claims_track_versions_and_clear_on_unclaim_or_delete() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let inv = sample("INV-C1", "32345678-1234-1234-1234-123456789012", "Valid");
+        let uuid = inv.uuid.clone();
+        let mut id = match add_to_pool(&conn, &inv, "<xml/>", "c1.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        mark_invoice_used(&conn, id, 0, "DOC-1").unwrap();
+        let claims = pending_pool_claims(&conn, 10).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].uuid, uuid);
+        assert_eq!(claims[0].used_by_label, "DOC-1");
+        assert_eq!(claims[0].version, 1);
+
+        // A newer claim bumps the version; stale ack leaves it pending.
+        mark_invoice_used(&conn, id, 0, "DOC-2").unwrap();
+        let claims = pending_pool_claims(&conn, 10).unwrap();
+        assert_eq!(claims[0].version, 2);
+        assert_eq!(claims[0].used_by_label, "DOC-2");
+        let acked = ack_pool_claims(&conn, &[PoolClaimRef { uuid: uuid.clone(), version: 1 }]).unwrap();
+        assert_eq!(acked, 0);
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 1);
+
+        // Label-guarded ack only removes the matching label.
+        ack_pool_claim_label(&conn, &uuid, "DOC-1").unwrap();
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 1);
+        ack_pool_claim_label(&conn, &uuid, "DOC-2").unwrap();
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 0);
+
+        // Unclaim clears any queued claim for that row.
+        mark_invoice_used(&conn, id, 0, "DOC-1").unwrap();
+        mark_invoice_available(&conn, id).unwrap();
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 0);
+
+        // A hard-delete event removes the row and all queued work for its uuid.
+        id = match add_to_pool(&conn, &inv, "<xml>2</xml>", "c1.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        mark_invoice_used(&conn, id, 0, "DOC-1").unwrap();
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 1);
+        let removed = delete_pool_invoice_by_uuid(&conn, &uuid).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(pending_pool_upload_count(&conn).unwrap(), 0);
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 0);
+        assert!(list_pool_summary(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delta_cursor_round_trips_and_clears() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        assert_eq!(get_pool_sync_cursor(&conn).unwrap(), None);
+        set_pool_sync_cursor(&conn, Some(42)).unwrap();
+        assert_eq!(get_pool_sync_cursor(&conn).unwrap(), Some(42));
+        set_pool_sync_cursor(&conn, Some(99)).unwrap();
+        assert_eq!(get_pool_sync_cursor(&conn).unwrap(), Some(99));
+        set_pool_sync_cursor(&conn, None).unwrap();
+        assert_eq!(get_pool_sync_cursor(&conn).unwrap(), None);
+
+        let inv = sample("INV-D1", "42345678-1234-1234-1234-123456789012", "Valid");
+        let id = match add_to_pool(&conn, &inv, "<xml/>", "d1.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        assert!(list_pool_delete_requests(&conn).unwrap().is_empty());
+        request_pool_delete(&conn, id, "user-1").unwrap();
+        let requests = list_pool_delete_requests(&conn).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].uuid, inv.uuid);
+        assert_eq!(requests[0].delete_requested_by, "user-1");
+        reject_pool_delete(&conn, id).unwrap();
+        assert!(list_pool_delete_requests(&conn).unwrap().is_empty());
     }
 
     #[test]
