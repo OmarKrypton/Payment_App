@@ -737,7 +737,9 @@ fn has_nine_digit_after_tax_id(name: &str) -> bool {
     false
 }
 
-// Explicit provider code, e.g. "A1", "A 1", "A-1" -> 'A'.
+// Explicit provider code, e.g. "A1", "A 1", "A-1", "A10" -> 'A'.
+// Only a letter followed by a 1–2 digit number starting at 1–9 is a code;
+// invoice numbers / document references like "S250048" or "A0998463" are not.
 fn provider_code_letter(raw: &str) -> Option<char> {
     let compact: String = raw
         .trim()
@@ -745,12 +747,18 @@ fn provider_code_letter(raw: &str) -> Option<char> {
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_' && *c != '.')
         .collect::<String>()
         .to_ascii_uppercase();
-    let mut chars = compact.chars();
-    let letter = chars.next()?;
+    let bytes = compact.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 3 {
+        return None;
+    }
+    let letter = bytes[0] as char;
     if !letter.is_ascii_alphabetic() {
         return None;
     }
-    if !chars.all(|c| c.is_ascii_digit()) {
+    if !(b'1'..=b'9').contains(&bytes[1]) {
+        return None;
+    }
+    if bytes.len() == 3 && !bytes[2].is_ascii_digit() {
         return None;
     }
     Some(letter)
@@ -758,12 +766,12 @@ fn provider_code_letter(raw: &str) -> Option<char> {
 
 fn re_provider_code_lead() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^\s*([A-Za-z])\s*[-_.]?\s*\d+(?:[\s\-–—:.,)]|$)").unwrap())
+    R.get_or_init(|| Regex::new(r"^\s*([A-Za-z])\s*[-_.]?\s*([1-9]\d?)(?:[\s\-–—:.,)]|$)").unwrap())
 }
 
 fn re_provider_code_trail() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*\d+\s*\)?\s*$").unwrap())
+    R.get_or_init(|| Regex::new(r"(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*([1-9]\d?)\s*\)?\s*$").unwrap())
 }
 
 // Legacy provider code stored at the start or end of the service name,
@@ -1075,7 +1083,7 @@ pub fn export_history_registry(
 
 #[cfg(test)]
 mod import_split_tests {
-    use super::import_split_included;
+    use super::{import_code_letter, import_split_included, provider_code_letter};
     use crate::models::ImportEntry;
 
     fn entry(name: &str, seller_tax_id: &str, attached_invoice: &str) -> ImportEntry {
@@ -1133,6 +1141,14 @@ mod import_split_tests {
         explicit.provider_code = "B3".into();
         assert!(import_split_included(&explicit));
 
+        let mut explicit_a10 = entry("Transport", "", "");
+        explicit_a10.provider_code = "A10".into();
+        assert!(import_split_included(&explicit_a10));
+
+        let mut explicit_b11 = entry("Transport", "", "");
+        explicit_b11.provider_code = "B11".into();
+        assert!(import_split_included(&explicit_b11));
+
         let mut explicit_e = entry("Service Provider", "616256493", "25573853707");
         explicit_e.provider_code = "E1".into();
         assert!(!import_split_included(&explicit_e), "E code must exclude even with a tax id");
@@ -1146,5 +1162,21 @@ mod import_split_tests {
         assert!(import_split_included(&entry("Transport (B2)", "", "")));
         assert!(!import_split_included(&entry("Service E1", "616256493", "25573853707")));
         assert!(!import_split_included(&entry("Service - D1 Nafeza", "", "")));
+    }
+
+    #[test]
+    fn invoice_numbers_are_not_provider_codes() {
+        // Invoice/document references with long digit runs must never become
+        // provider codes or feed the split through a bogus A–D letter.
+        assert_eq!(provider_code_letter("S250048"), None);
+        assert_eq!(provider_code_letter("A0998463"), None);
+        assert_eq!(provider_code_letter("A10"), Some('A'));
+        assert_eq!(provider_code_letter("B11"), Some('B'));
+        assert_eq!(import_code_letter("Commercial invoice S250048"), None);
+        assert_eq!(import_code_letter("DHL GLOBAL FORWARDING A0998463"), None);
+        assert_eq!(import_code_letter("DHL GLOBAL FORWARDING A0998463 A1"), Some('A'));
+        assert!(!import_split_included(&entry("Commercial invoice S250048", "", "")));
+        assert!(!import_split_included(&entry("DHL GLOBAL FORWARDING A0998463", "", "")));
+        assert!(import_split_included(&entry("DHL GLOBAL FORWARDING A0998463 A1", "", "")));
     }
 }

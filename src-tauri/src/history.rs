@@ -1334,6 +1334,112 @@ pub fn list_pool_supplier_rows(conn: &Connection) -> Result<Vec<PoolSupplierRow>
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PoolVatBucket {
+    pub vat_rate: f64,
+    pub net_amount: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PoolVatBreakdown {
+    pub uuid: String,
+    pub buckets: Vec<PoolVatBucket>,
+}
+
+/// Group an invoice's `lines_json` net amounts by VAT rate. Attaching a mixed
+/// VAT invoice (e.g. 14% + 10% lines) must create one import service row per
+/// VAT bucket rather than averaging all VAT into one made-up rate.
+pub fn get_pool_vat_breakdown(
+    conn: &Connection,
+    uuids: &[String],
+) -> Result<Vec<PoolVatBreakdown>, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in uuids {
+        let key = raw.trim().to_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found: HashMap<String, Vec<PoolVatBucket>> = HashMap::new();
+    for chunk in keys.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT UPPER(uuid), lines_json FROM eta_invoices WHERE UPPER(uuid) IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (uuid_key, lines_json) = row.map_err(|e| e.to_string())?;
+            let lines = serde_json::from_str::<Vec<Value>>(&lines_json).unwrap_or_default();
+            let mut raw_buckets: Vec<(i64, f64)> = Vec::new();
+            for line in lines {
+                let num = |key: &str| -> Option<f64> {
+                    line.get(key).and_then(|v| {
+                        v.as_f64().or_else(|| {
+                            v.as_str().and_then(|s| {
+                                s.trim().trim_end_matches('%').parse::<f64>().ok()
+                            })
+                        })
+                    })
+                };
+                let line_total = num("line_total").unwrap_or_else(|| {
+                    num("quantity").unwrap_or(1.0) * num("unit_price").unwrap_or(0.0)
+                });
+                if !line_total.is_finite() || line_total <= 0.0 {
+                    continue;
+                }
+                let mut rate = num("vat_rate").unwrap_or(0.0);
+                let vat_amount = num("vat_amount").unwrap_or(0.0);
+                if rate <= 0.0 && vat_amount > 0.0 {
+                    let derived = (vat_amount / line_total * 100.0 * 100.0).round() / 100.0;
+                    if derived > 0.0 && derived <= 100.0 {
+                        rate = derived;
+                    }
+                }
+                if !rate.is_finite() || rate < 0.0 || rate > 100.0 {
+                    continue;
+                }
+                let basis_points = (rate * 100.0).round() as i64;
+                if let Some(bucket) = raw_buckets.iter_mut().find(|(bp, _)| *bp == basis_points) {
+                    bucket.1 += line_total;
+                } else {
+                    raw_buckets.push((basis_points, line_total));
+                }
+            }
+            let buckets = raw_buckets
+                .into_iter()
+                .map(|(bp, net)| PoolVatBucket {
+                    vat_rate: (bp as f64) / 100.0,
+                    net_amount: (net * 100.0).round() / 100.0,
+                })
+                .collect::<Vec<_>>();
+            found.insert(uuid_key, buckets);
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| {
+            found.remove(&key).map(|buckets| PoolVatBreakdown {
+                uuid: key,
+                buckets,
+            })
+        })
+        .collect())
+}
+
 /// Re-parse pool rows whose line items were never captured. Older builds did not
 /// understand the ETA portal's escaped-XML export, so those rows stored an empty
 /// `lines_json` (and no VAT). Re-running the parser on the kept `raw_xml` fills
@@ -3152,6 +3258,29 @@ mod pool_supersede_tests {
         assert_eq!(r.rated_lines.len(), 1);
         assert_eq!(r.rated_lines[0].description, "Freight");
         assert_eq!(r.rated_lines[0].vat_rate, 14.0);
+    }
+
+    #[test]
+    fn pool_vat_breakdown_groups_mixed_rates() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let lines = r#"[{"description":"Delivery","vat_rate":14,"line_total":53762,"vat_amount":7526.68},{"description":"Storage","vat_rate":10,"line_total":26490},{"description":"Rounding","vat_rate":0,"line_total":5},{"description":"Derived","vat_amount":26,"line_total":260}]"#;
+        conn.execute(
+            "INSERT INTO eta_invoices (invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, raw_xml, file_name, doc_status, status, created_at) \
+             VALUES ('A0910185','UUID-VAT','200201336','DHL GLOBAL FORWARDING','2','B','d','EGP',80517,10175.68,0,90692.68,?1,'','a.xml','Valid','available','t')",
+            params![lines],
+        )
+        .unwrap();
+        let rows = get_pool_vat_breakdown(&conn, &["uuid-vat".to_string(), "missing".to_string()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uuid, "UUID-VAT");
+        assert_eq!(rows[0].buckets.len(), 3);
+        assert_eq!(rows[0].buckets[0].vat_rate, 14.0);
+        assert_eq!(rows[0].buckets[0].net_amount, 53762.0);
+        assert_eq!(rows[0].buckets[1].vat_rate, 10.0);
+        assert_eq!(rows[0].buckets[1].net_amount, 26750.0);
+        assert_eq!(rows[0].buckets[2].vat_rate, 0.0);
+        assert_eq!(rows[0].buckets[2].net_amount, 5.0);
     }
 }
 

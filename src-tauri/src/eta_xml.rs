@@ -244,6 +244,27 @@ fn service_matches_invoice(service_name: &str, invoice_id: &str) -> bool {
     })
 }
 
+/// Match an import row to the invoice being validated. Attached rows carry
+/// authoritative attachment metadata; the visible service name is now a
+/// provider label (e.g. "DHL GLOBAL FORWARDING TAX ID: 200201336") without
+/// the invoice number. Manual/legacy unattached rows still match by service
+/// name exactly as before.
+fn import_entry_matches_invoice(entry: &serde_json::Value, invoice: &EtaInvoice) -> bool {
+    let text = |key: &str| -> &str {
+        entry.get(key).and_then(|v| v.as_str()).unwrap_or("").trim()
+    };
+    let attached_uuid = text("attached_uuid");
+    let invoice_uuid = invoice.uuid.trim();
+    if !attached_uuid.is_empty() && !invoice_uuid.is_empty() {
+        return normalize_id(attached_uuid) == normalize_id(invoice_uuid);
+    }
+    let attached_invoice = text("attached_invoice");
+    if !attached_invoice.is_empty() {
+        return normalize_id(attached_invoice) == normalize_id(&invoice.invoice_id);
+    }
+    service_matches_invoice(text("service_name"), &invoice.invoice_id)
+}
+
 /// Some ETA portal exports embed the real document as an *escaped XML string*
 /// inside the outer `<document>` element instead of the JSON block the SDK
 /// emits. This converts that inner XML into the same JSON shape the parser
@@ -894,13 +915,11 @@ pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Resul
         if let Some(entries) = import_entries {
             // Collect ALL form entries matching this XML invoice.
             // Multiple services can reference the same invoice (e.g. two lines with
-            // different VAT rates), so we match every entry whose service_name contains
-            // the invoice id, then validate the aggregated totals and each line.
+            // different VAT rates), so we match every attached entry plus manual
+            // entries whose service_name contains the invoice id, then validate the
+            // aggregated totals and each line.
             matched_entry_indices = entries.iter().enumerate()
-                .filter(|(_, entry)| {
-                    let name = entry.get("service_name").and_then(|v| v.as_str()).unwrap_or("");
-                    service_matches_invoice(name, &invoice.invoice_id)
-                })
+                .filter(|(_, entry)| import_entry_matches_invoice(entry, &invoice))
                 .map(|(i, _)| i)
                 .collect();
 
@@ -1433,6 +1452,49 @@ mod tests {
         let inv = parse_eta_xml(xml).unwrap();
         let res = validate_eta_against_form(&inv, form_json).unwrap();
         assert!(res.is_valid, "import partial credit effective totals must validate: {:#?}", res.issues);
+    }
+
+    #[test]
+    fn matches_attached_split_vat_entries_with_canonical_service_name() {
+        let xml = r#"<document>
+  <uuid>UUID-MULTI</uuid>
+  <internalId>A0910185</internalId>
+  <issuerId>200201336</issuerId>
+  <issuerName>DHL GLOBAL FORWARDING</issuerName>
+  <receiverId>100489095</receiverId>
+  <netAmount>80252</netAmount>
+  <total>90427.68</total>
+  <document>
+    {"invoiceLines":[
+      {"description":"Delivery","quantity":1,"netTotal":53762,"taxableItems":[
+        {"taxType":"T1","rate":14,"amount":7526.68,"subType":"V009"}]},
+      {"description":"Reporting","quantity":1,"netTotal":26490,"taxableItems":[
+        {"taxType":"T2","rate":10,"amount":2649,"subType":"Tbl01"}]}],
+     "taxTotals":[{"taxType":"T1","amount":7526.68},{"taxType":"T2","amount":2649}],
+     "netAmount":80252,"totalAmount":90427.68}
+  </document>
+</document>"#;
+        let inv = parse_eta_xml(xml).unwrap();
+        assert_eq!(inv.uuid, "UUID-MULTI");
+        assert_eq!(inv.net_amount, 80252.0);
+        assert_eq!(inv.total_vat, 10175.68);
+        let form_json = r#"{
+            "doc_type": "import",
+            "buyer_tax_id": "100489095",
+            "seller_tax_ids": ["200201336"],
+            "invoices": [{"invoice_no": "A0910185", "seller_tax_id": "200201336", "amount": "80252"}],
+            "import_entries": [
+                {"provider_code": "A1", "service_name": "DHL GLOBAL FORWARDING TAX ID: 200201336",
+                 "amount": "53762", "rate": "1", "vat_rate": "14%", "wht_rate": "0%", "free_wht": true,
+                 "attached_invoice": "A0910185", "attached_uuid": "UUID-MULTI", "seller_tax_id": "200201336"},
+                {"provider_code": "A1", "service_name": "DHL GLOBAL FORWARDING TAX ID: 200201336",
+                 "amount": "26490", "rate": "1", "vat_rate": "10%", "wht_rate": "0%", "free_wht": true,
+                 "attached_invoice": "A0910185", "attached_uuid": "UUID-MULTI", "seller_tax_id": "200201336"}
+            ]
+        }"#;
+        let res = validate_eta_against_form(&inv, form_json).unwrap();
+        assert_eq!(res.matched_entry_indices, vec![0, 1], "both attached VAT rows must match by attachment");
+        assert!(res.is_valid, "split VAT entries must validate against totals: {:#?}", res.issues);
     }
 
     #[test]

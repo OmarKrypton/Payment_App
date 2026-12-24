@@ -339,6 +339,13 @@ fn get_pool_invoices_by_uuids(state: tauri::State<'_, DbState>, uuids: Vec<Strin
     history::list_pool_by_uuids(conn, &uuids)
 }
 
+#[tauri::command(async)]
+fn get_pool_vat_breakdown(state: tauri::State<'_, DbState>, uuids: Vec<String>) -> Result<Vec<history::PoolVatBreakdown>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::get_pool_vat_breakdown(conn, &uuids)
+}
+
 #[tauri::command]
 fn mark_pool_invoice_used(state: tauri::State<'_, DbState>, id: i64, snapshot_id: i64, snapshot_label: String) -> Result<(), String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
@@ -510,7 +517,11 @@ fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json
     let pool = history::list_pool(conn)?;
     let cancellations = history::credit_cancellations(conn)?;
     let mut results = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for pool_id in &ids {
+        if !seen_ids.insert(*pool_id) {
+            continue;
+        }
         let pool_inv = pool.iter().find(|p| p.id == *pool_id)
             .ok_or_else(|| format!("Pool row {} not found", pool_id))?;
 
@@ -873,6 +884,7 @@ pub fn run() {
             list_invoice_pool_detail,
             list_pool_supplier_rows,
             get_pool_invoices_by_uuids,
+            get_pool_vat_breakdown,
             mark_pool_invoice_used,
             mark_pool_invoices_used,
             mark_pool_invoice_available,

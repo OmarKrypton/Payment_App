@@ -344,44 +344,77 @@ const extractTaxIdFromName = (name: string): string => {
 // stored the code at the start or end of the service name; read it for
 // backwards compatibility and move it into the column when a document loads.
 const normalizeProviderCode = (raw: any): string => {
-  const s = String(raw ?? "").trim().toUpperCase();
-  if (!s) return "";
-  const compact = s.replace(/[\s._-]+/g, "");
-  if (/^[A-Z]\d*$/.test(compact)) return compact;
-  const embedded = /(?:^|[^A-Z0-9])([A-Z])\s*[-_.]?\s*(\d+)(?=[^0-9]|$)/.exec(s);
-  if (embedded) return `${embedded[1]}${embedded[2]}`;
-  return s.slice(0, 8);
+  const compact = String(raw ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s._-]+/g, "");
+  return /^[A-Z][1-9]\d?$/.test(compact) ? compact : "";
 };
 const parseLegacyProviderCode = (name: string): { code: string; name: string } => {
   const raw = String(name || "");
   if (!raw.trim()) return { code: "", name: raw };
-  const lead = /^\s*([A-Za-z])\s*[-_.]?\s*(\d+)(?=$|[\s\-–—:.,)])/.exec(raw);
+  const lead = /^\s*([A-Za-z])\s*[-_.]?\s*([1-9]\d?)(?=$|[\s\-–—:.,)])/.exec(raw);
   if (lead) {
     const rest = raw.slice(lead[0].length).replace(/^[\s\-–—:.,)]+/, "").trim();
     return { code: `${lead[1].toUpperCase()}${lead[2]}`, name: rest || raw.trim() };
   }
-  const trail = /(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*(\d+)\s*\)?\s*$/.exec(raw);
+  const trail = /(?:^|[\s\-–—:.,(/])([A-Za-z])\s*[-_.]?\s*([1-9]\d?)\s*\)?\s*$/.exec(raw);
   if (trail) {
     const rest = raw.slice(0, trail.index).replace(/[\s\-–—:.,(/]+$/, "").trim();
     return { code: `${trail[1].toUpperCase()}${trail[2]}`, name: rest || raw.trim() };
   }
   return { code: "", name: raw };
 };
+const providerCodeCanonicalServiceName = (sellerName: any, sellerTaxId: any, fallback: any): string => {
+  const seller = String(sellerName ?? "").trim();
+  const taxId = taxIdDigits(sellerTaxId);
+  if (seller && taxId.length === 9) return `${seller} TAX ID: ${taxId}`;
+  if (seller) return seller;
+  return String(fallback ?? "").trim();
+};
 const importEntryProviderCode = (e: any): string => {
   const explicit = normalizeProviderCode(e?.provider_code);
-  if (/^[A-Z]\d*$/.test(explicit)) return explicit;
+  if (explicit) return explicit;
   return parseLegacyProviderCode(String(e?.service_name || "")).code;
 };
 const normalizeImportEntry = (e: any): any => {
   if (!e || typeof e !== "object") return e;
-  let provider_code = normalizeProviderCode(e.provider_code);
-  if (!/^[A-Z]\d*$/.test(provider_code)) provider_code = "";
+  const rawProviderCode = String(e.provider_code ?? "").trim();
+  let provider_code = normalizeProviderCode(rawProviderCode);
   let service_name = String(e.service_name ?? "");
   if (!provider_code) {
     const legacy = parseLegacyProviderCode(service_name);
     if (legacy.code) {
       provider_code = legacy.code;
       service_name = legacy.name;
+    }
+  }
+  const attached = !!(String(e.attached_invoice || "").trim() || String(e.attached_uuid || "").trim());
+  if (attached) {
+    // Old auto-generated attached names were "<seller> <invoice>" or had the
+    // invoice token stripped into provider_code by the old loose parser. Move
+    // them to the same typed format as manually entered providers.
+    const company = String(e.company_name || "").trim();
+    const sellerTax = isNineDigitTaxId(e.seller_tax_id) ? taxIdDigits(e.seller_tax_id) : "";
+    if (company && sellerTax) {
+      const canonical = `${company} TAX ID: ${sellerTax}`;
+      const trimmed = service_name.trim();
+      const autoNames = new Set([
+        company,
+        `${company} ${String(e.attached_invoice || "").trim()}`.trim(),
+        canonical,
+      ]);
+      if (autoNames.has(trimmed)) service_name = canonical;
+    }
+    // Every attached invoice needs an included A–D code so it feeds the
+    // EGP/USD cards. Preserve an explicit valid code (including E+ exclusions).
+    if (!provider_code) provider_code = "A1";
+  } else if (!provider_code && rawProviderCode) {
+    // Restore an invoice token that an older version stripped from an
+    // unattached service name into the provider code column.
+    const token = rawProviderCode.toUpperCase().replace(/[\s._-]+/g, "");
+    if (/^[A-Z][1-9]\d*$/.test(token) && !service_name.toUpperCase().includes(token)) {
+      service_name = `${service_name.trim()} ${token}`.trim();
     }
   }
   if (e.provider_code === provider_code && e.service_name === service_name) return e;
@@ -3159,7 +3192,11 @@ function App() {
     recalc(formRef.current);
   };
   const updImportEntry = (i: number, k: string, v: any) => {
-    const value = k === "provider_code" ? normalizeProviderCode(v) : v;
+    // Provider codes are strict A1-style tokens, but keep partial input while
+    // typing (e.g. "A" -> "A1") and only validate on blur.
+    const value = k === "provider_code"
+      ? String(v ?? "").trim().toUpperCase().replace(/[\s._-]+/g, "").slice(0, 3)
+      : v;
     updateNested("import_entries", i, k, value);
     const entry = { ...(formRef.current.import_entries ?? [])[i], [k]: value };
     if (k === "service_name" && !entry.attached_invoice && !entry.attached_uuid) {
@@ -4694,7 +4731,7 @@ function App() {
                 const wht = e.free_wht ? 0 : Math.round(displayAmt * whtRate / 100 * 100) / 100;
                 return (
                   <div key={i} className="prov-row">
-                    <FastInput className="prov-input prov-code" value={e.provider_code || ""} placeholder="A1" maxLength={6}
+                    <FastInput className="prov-input prov-code" value={e.provider_code || ""} placeholder="A1" maxLength={3}
                       onChange={v => updImportEntry(i, "provider_code", v)}
                       onBlur={v => { const code = normalizeProviderCode(v); updImportEntry(i, "provider_code", code); return code; }} />
                     <div className="prov-svc">
@@ -4722,7 +4759,7 @@ function App() {
                     <div style={{textAlign:'center'}}>
                       <input type="checkbox" className="prov-chk" checked={e.free_wht} onChange={() => updImportEntry(i, "free_wht", !e.free_wht)} />
                     </div>
-                    <RateSelect value={e.vat_rate} options={["0%","5%","9%","10%","14%"]} onChange={v => updImportEntry(i, "vat_rate", v)} className="prov-sel" />
+                    <RateSelect value={e.vat_rate} options={Array.from(new Set(["0%","5%","9%","10%","14%", ...(e.vat_rate ? [String(e.vat_rate)] : [])]))} onChange={v => updImportEntry(i, "vat_rate", v)} className="prov-sel" />
                     <RateSelect value={e.wht_rate} options={["0%","1%","3%","5%","10%"]} onChange={v => updImportEntry(i, "wht_rate", v)} className="prov-sel" />
                     <div style={{textAlign:'center'}}>
                       <input type="checkbox" className="prov-chk" checked={e.temp_labour} onChange={() => updImportEntry(i, "temp_labour", !e.temp_labour)} />
@@ -8016,35 +8053,75 @@ function App() {
     return { target, offset, full: offset.total + 0.02 >= Number(target.grand_total || 0) };
   };
 
-  const poolToImportEntry = (p: any) => {
+  const fetchPoolVatBuckets = async (rows: any[]): Promise<Map<string, any[]>> => {
+    const out = new Map<string, any[]>();
+    const uuids = Array.from(new Set(rows
+      .map((p: any) => String(p?.uuid || "").trim().toUpperCase())
+      .filter(Boolean)));
+    if (uuids.length === 0) return out;
+    try {
+      const result = await invoke<any[]>("get_pool_vat_breakdown", { uuids });
+      for (const r of result || []) {
+        const key = String(r?.uuid || "").trim().toUpperCase();
+        if (!key) continue;
+        out.set(key, Array.isArray(r.buckets) ? r.buckets : []);
+      }
+    } catch (e) {
+      console.warn("VAT breakdown lookup failed; falling back to invoice average", e);
+    }
+    return out;
+  };
+
+  const poolToImportEntries = (p: any, vatBuckets?: any[]) => {
     const net = Number(p.net_amount ?? 0);
-    const vatPct = net > 0 ? Math.round(((p.total_vat ?? 0) / net) * 100) : 14;
-    const whtPct = net > 0 ? Math.round(((p.total_wht ?? 0) / net) * 100) : 0;
     const offset = creditOffsetForInvoice(p);
-    const effNet = Math.max(0, net - offset.net);
+    const effNet = Math.max(0, Math.round((net - offset.net) * 100) / 100);
+    const whtPct = net > 0 ? Math.round(((p.total_wht ?? 0) / net) * 100) : 0;
     const creditNet = Math.min(offset.net, net);
     const creditVat = Math.min(offset.vat, Number(p.total_vat ?? 0));
     const creditWht = Math.min(offset.wht, Number(p.total_wht ?? 0));
-    return {
-      provider_code: "",
-      service_name: `${p.seller_name || p.invoice_id} ${p.invoice_id}`.trim(),
-      amount: effNet.toFixed(2),
+    const serviceName = providerCodeCanonicalServiceName(p.seller_name, p.seller_tax_id, p.invoice_id);
+    const buckets = (Array.isArray(vatBuckets) ? vatBuckets : [])
+      .map((b: any) => ({
+        vat_rate: Number(b?.vat_rate) || 0,
+        net_amount: Number(b?.net_amount) || 0,
+      }))
+      .filter((b: any) => b.net_amount > 0);
+    const bucketTotal = buckets.reduce((sum: number, b: any) => sum + b.net_amount, 0);
+    const allocations: { amount: number; vat_rate: number }[] = [];
+    if (buckets.length > 0 && bucketTotal > 0) {
+      let allocated = 0;
+      buckets.forEach((b: any, i: number) => {
+        const amount = i === buckets.length - 1
+          ? Math.max(0, Math.round((effNet - allocated) * 100) / 100)
+          : Math.max(0, Math.round((effNet * b.net_amount / bucketTotal) * 100) / 100);
+        allocated += amount;
+        allocations.push({ amount, vat_rate: b.vat_rate });
+      });
+    } else {
+      const vatPct = net > 0 ? Math.round(((p.total_vat ?? 0) / net) * 100) : 14;
+      allocations.push({ amount: effNet, vat_rate: vatPct });
+    }
+    return allocations.map((part, index) => ({
+      provider_code: "A1",
+      service_name: serviceName,
+      amount: part.amount.toFixed(2),
       rate: importRateForPoolInvoice(p),
       free_wht: false,
       wht_rate: `${whtPct}%`,
-      vat_rate: `${vatPct}%`,
+      vat_rate: `${Math.round(part.vat_rate * 100) / 100}%`,
       temp_labour: false,
       attached_invoice: p.invoice_id,
       seller_tax_id: p.seller_tax_id || "",
       company_name: p.seller_name || "",
       attached_uuid: p.uuid || "",
-      ...(offset.ids.length > 0 ? {
+      ...(index === 0 && offset.ids.length > 0 ? {
         credit_note_ids: offset.ids,
         credit_net: creditNet.toFixed(2),
         credit_vat: creditVat.toFixed(2),
         credit_wht: creditWht.toFixed(2),
       } : {}),
-    };
+    }));
   };
 
   const poolToBankInvoice = (p: any) => {
@@ -8075,12 +8152,12 @@ function App() {
       const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
       const attached = entries.filter((e: any) => poolIds.has(e.attached_invoice));
       if (attached.length === 0) return;
-      const poolRowIds = attached.map((e: any) => {
+      const poolRowIds = Array.from(new Set(attached.map((e: any) => {
         const pi = e.attached_uuid
           ? poolList.find((x: any) => x.uuid === e.attached_uuid)
           : poolList.find((x: any) => x.invoice_id === e.attached_invoice);
         return pi?.id;
-      }).filter((x): x is number => x != null);
+      }).filter((x): x is number => x != null)));
       if (poolRowIds.length === 0) return;
       const formJson = JSON.stringify(formRef.current);
       const results = await invoke<any[]>("validate_from_pool", { ids: poolRowIds, formJson });
@@ -8105,12 +8182,12 @@ function App() {
       showAlert(t("本文档没有可验证的已附加发票", "This document has no attached invoices to validate"));
       return;
     }
-    const poolRowIds = rows.map(r => {
+    const poolRowIds = Array.from(new Set(rows.map(r => {
       const pi = r.uuid
         ? poolList.find((x: any) => x.uuid === r.uuid)
         : poolList.find((x: any) => x.invoice_id === r.no && (isImp || x.seller_tax_id === r.seller));
       return pi?.id;
-    }).filter((x): x is number => x != null);
+    }).filter((x): x is number => x != null)));
     if (poolRowIds.length === 0) {
       showAlert(t("在发票池中找不到已附加的发票", "Attached invoices were not found in the pool"));
       return;
@@ -8211,6 +8288,7 @@ function App() {
     const current = [...(formRef.current.import_entries ?? [])];
     const entryImp = (e: any) => ({
       ...e,
+      provider_code: normalizeProviderCode(e.provider_code) || "A1",
       attached_invoice: p.invoice_id,
       attached_uuid: p.uuid || "",
       // The claimed invoice's seller is authoritative — a stale hidden seller
@@ -8245,7 +8323,9 @@ function App() {
       current[idx] = { ...entryImp(same), ...creditMetaForPool(p) };
       nextEntries = current;
     } else {
-      nextEntries = [...current, poolToImportEntry(p)];
+      const breakdown = await fetchPoolVatBuckets([p]);
+      const key = String(p.uuid || "").trim().toUpperCase();
+      nextEntries = [...current, ...poolToImportEntries(p, breakdown.get(key) || [])];
     }
     const prevForm = formRef.current;
     const nextForm = withBuyerTaxFromPool(
@@ -8318,6 +8398,8 @@ function App() {
       if (conflictCount > 0) void loadPool(true);
       return;
     }
+    const newRows = allowed.filter(c => c.idx < 0).map(c => c.p);
+    const breakdownMap = await fetchPoolVatBuckets(newRows);
     const entries = [...current];
     for (const c of allowed) {
       const { p } = c;
@@ -8325,6 +8407,7 @@ function App() {
         const same = entries[c.idx];
         entries[c.idx] = {
           ...same,
+          provider_code: normalizeProviderCode(same.provider_code) || "A1",
           attached_invoice: p.invoice_id,
           attached_uuid: p.uuid || "",
           // The claimed invoice's seller wins over any stale hidden seller.
@@ -8332,7 +8415,8 @@ function App() {
           ...creditMetaForPool(p),
         };
       } else {
-        entries.push(poolToImportEntry(p));
+        const key = String(p.uuid || "").trim().toUpperCase();
+        entries.push(...poolToImportEntries(p, breakdownMap.get(key) || []));
       }
     }
     const allowedRows = allowed.map(c => c.p);
@@ -9813,7 +9897,11 @@ function App() {
               </div>
               <div className="sb-doc-track">
                 <i style={{ width: `${(() => {
-                  const total = isImport ? (data.import_entries ?? []).filter((e: any) => e.attached_invoice).length : (data.invoices ?? []).length;
+                  const total = isImport
+                    ? new Set((data.import_entries ?? [])
+                        .filter((e: any) => e.attached_invoice)
+                        .map((e: any) => String(e.attached_uuid || e.attached_invoice))).size
+                    : (data.invoices ?? []).length;
                   if (!total) return data.doc_serial ? 100 : 18;
                   if (isImport) return 100;
                   return data.paid ? 100 : 45;
