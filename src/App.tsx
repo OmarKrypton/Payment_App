@@ -2700,6 +2700,16 @@ function App() {
     return { sellers: Array.from(sellerSet), currencies: Array.from(currencySet), sellerNameByTax };
   }, [poolList]);
   const [resultSearch, setResultSearch] = useState("");
+  const [resultLimit, setResultLimit] = useState(60);
+  const shownEtaResults = useMemo(() => {
+    const results = etaResult || [];
+    const rq = resultSearch.trim().toLowerCase();
+    if (!rq) return results;
+    return results.filter((r: any) => {
+      const hay = [r?.invoice?.invoice_id || "", r?.invoice?.seller_name || "", r?.invoice?.seller_tax_id || ""].join(" ").toLowerCase();
+      return hay.includes(rq);
+    });
+  }, [etaResult, resultSearch]);
   const [overwriteTarget, setOverwriteTargetState] = useState<SnapshotTarget | null>(null);
   const overwriteTargetRef = useRef<SnapshotTarget | null>(null);
   const setOverwriteTarget = useCallback((target: SnapshotTarget | null) => {
@@ -3457,7 +3467,9 @@ function App() {
       void (async () => {
         try {
           const rows = await documentPoolRows({ invoices: [inv] }, label);
-          await releasePoolRows(rows);
+          const result = await releasePoolRows(rows);
+          const released = rowsWithoutReleaseConflicts(rows, result.conflicts);
+          if (released.length) await detachReleasedPoolRows(released);
         } catch (e) { console.error("release deleted invoice failed", e); }
       })();
     }
@@ -3509,7 +3521,9 @@ function App() {
       void (async () => {
         try {
           const rows = await documentPoolRows({ import_entries: [inv] }, label);
-          await releasePoolRows(rows);
+          const result = await releasePoolRows(rows);
+          const released = rowsWithoutReleaseConflicts(rows, result.conflicts);
+          if (released.length) await detachReleasedPoolRows(released);
         } catch (e) { console.error("release deleted import entry failed", e); }
       })();
     }
@@ -3585,6 +3599,9 @@ function App() {
     const currentSavedLabels = new Set<string>();
     if (currentSqlDefault) currentSavedLabels.add(currentSqlDefault);
     if (overwriteTarget?.label) currentSavedLabels.add(String(overwriteTarget.label).trim());
+    const currentClaimLabels = new Set<string>(currentSavedLabels);
+    const currentDraftNo = formRef.current?.draft_no ?? draftNo;
+    if (!currentSqlDefault && currentDraftNo) currentClaimLabels.add(`Draft ${currentDraftNo}`);
     const currentSavedId = overwriteTarget?.id;
     const currentSavedRemote = overwriteTarget?.remote === true;
     const isCurrentSavedSnapshot = (d: any) =>
@@ -3592,17 +3609,23 @@ function App() {
       (currentSavedId != null && d?.id != null &&
         Number(d.id) === Number(currentSavedId) &&
         (d.remote === true) === currentSavedRemote);
-    const currentInvs: { no: string; seller: string; uuid: string; amount: number }[] = [];
+    const currentInvs: { no: string; seller: string; uuid: string; amount: number; attached: boolean }[] = [];
     if (isImportDocument(formRef.current)) {
       (formRef.current.import_entries || []).forEach((e: any) => {
-        if (e.attached_invoice) currentInvs.push({ no: String(e.attached_invoice), seller: String(e.seller_tax_id || "").trim(), uuid: String(e.attached_uuid || "").trim(), amount: Number(String(e.amount ?? "").replace(/,/g, "")) || 0 });
+        if (e.attached_invoice) currentInvs.push({ no: String(e.attached_invoice), seller: String(e.seller_tax_id || "").trim(), uuid: String(e.attached_uuid || "").trim(), amount: Number(String(e.amount ?? "").replace(/,/g, "")) || 0, attached: true });
       });
     } else {
       (formRef.current.invoices || []).forEach((inv: any) => {
-        if (inv.invoice_no) currentInvs.push({ no: String(inv.invoice_no), seller: String(inv.seller_tax_id || "").trim(), uuid: String(inv.attached_uuid || "").trim(), amount: Number(String(inv.amount ?? "").replace(/,/g, "")) || 0 });
+        if (inv.invoice_no) currentInvs.push({
+          no: String(inv.invoice_no),
+          seller: String(inv.seller_tax_id || "").trim(),
+          uuid: String(inv.attached_uuid || "").trim(),
+          amount: Number(String(inv.amount ?? "").replace(/,/g, "")) || 0,
+          attached: !!(inv.attached_invoice || inv.attached_uuid),
+        });
       });
     }
-    const sameInvoiceRef = (a: { no: string; seller: string; uuid: string; amount: number }, b: any): boolean => {
+    const sameInvoiceRef = (a: { no: string; seller: string; uuid: string; amount: number; attached?: boolean }, b: any): boolean => {
       const bu = String(b?.uuid || "").trim();
       const bs = String(b?.seller || "").trim();
       if (a.uuid && bu) return a.uuid === bu;
@@ -3614,9 +3637,39 @@ function App() {
       // a matching id alone is too weak to flag (different suppliers reuse ids).
       return !a.seller && !bs;
     };
+    // A pool-attached invoice is owned by whoever the live pool row says. An
+    // old saved snapshot that still mentions an unclaimed (or re-claimed)
+    // invoice is stale metadata and must not block the new document.
+    const livePoolRowForInvoice = (cur: { no: string; seller: string; uuid: string; attached?: boolean }) => {
+      if (!cur.attached) return null;
+      const cu = cur.uuid.trim().toUpperCase();
+      if (cu) {
+        const byUuid = poolList.find((p: any) => String(p.uuid || "").trim().toUpperCase() === cu);
+        if (byUuid) return byUuid;
+      }
+      const no = cur.no.trim();
+      if (!no) return null;
+      const matches = poolList.filter((p: any) => String(p.invoice_id || "").trim() === no && (
+        !cur.seller || !String(p.seller_tax_id || "").trim() ||
+        normalizeTaxIdInput(p.seller_tax_id) === normalizeTaxIdInput(cur.seller)
+      ));
+      return matches.length === 1 ? matches[0] : null;
+    };
     const doublePayWarnings: { invoice: string; serials: string[]; uuid: string; seller: string; amount: number }[] = [];
     if (!formRef.current.remainder_of) {
       for (const cur of currentInvs) {
+        const livePoolRow = livePoolRowForInvoice(cur);
+        if (livePoolRow) {
+          const owner = String(livePoolRow.used_by_label || "").trim();
+          if (livePoolRow.status !== "used") continue;
+          if (owner && (currentClaimLabels.has(owner) || currentSavedLabels.has(owner))) continue;
+          if (owner) {
+            doublePayWarnings.push({
+              invoice: cur.no, serials: [owner], uuid: cur.uuid, seller: cur.seller, amount: cur.amount,
+            });
+            continue;
+          }
+        }
         const others = savedDocsIndex.filter((d: any) => !isCurrentSavedSnapshot(d) && d.invoices.some((i: any) => sameInvoiceRef(cur, i)));
         if (others.length > 0) doublePayWarnings.push({ invoice: cur.no, serials: others.map(o => o.label), uuid: cur.uuid, seller: cur.seller, amount: cur.amount });
       }
@@ -8607,6 +8660,7 @@ function App() {
       return;
     }
     if (etaResult && etaResult.length > 0) {
+      setResultLimit(60);
       setShowEtaResult(true);
       return;
     }
@@ -9207,6 +9261,108 @@ function App() {
     }
   };
 
+  // A pool row can be referenced by saved snapshots other than the one that is
+  // currently open (for example an older document still carrying the invoice
+  // after the pool row was unclaimed). Left behind, that stale reference keeps
+  // the duplicate-payment blocker alive on the new/correct document, so remove
+  // the released rows from every saved document that still mentions them.
+  const summaryReferencesPoolRow = (summary: any, poolRow: any): boolean => {
+    if (!summary || !poolRow) return false;
+    const list = Array.isArray(summary.invoices) ? summary.invoices : [];
+    const poolUuid = String(poolRow.uuid || "").trim().toUpperCase();
+    const poolNo = String(poolRow.invoice_id || "").trim();
+    const poolSeller = normalizeTaxIdInput(poolRow.seller_tax_id || "");
+    return list.some((inv: any) => {
+      if (!inv || typeof inv !== "object") return false;
+      const invUuid = String(inv.uuid || "").trim().toUpperCase();
+      if (poolUuid && invUuid) return poolUuid === invUuid;
+      const invNo = String(inv.no || "").trim();
+      if (!poolNo || invNo !== poolNo) return false;
+      const invSeller = normalizeTaxIdInput(inv.seller || "");
+      return !invSeller || !poolSeller || invSeller === poolSeller;
+    });
+  };
+
+  const detachPoolRowsFromSavedDocuments = async (rows: any[]): Promise<number> => {
+    const targets = rows.filter(Boolean);
+    if (!targets.length) return 0;
+    type Candidate = { id: number; remote: boolean; label: string };
+    const candidates = new Map<string, Candidate>();
+    const add = (id: any, remote: boolean, label: any, summary: any) => {
+      if (id == null || !summary) return;
+      if (!targets.some((p) => summaryReferencesPoolRow(summary, p))) return;
+      const key = `${remote ? "r" : "l"}:${id}`;
+      if (!candidates.has(key)) candidates.set(key, { id: Number(id), remote, label: String(label || "") });
+    };
+    for (const d of (savedDocsIndex || []) as any[]) {
+      add(d.id, d.remote === true, d.label, d);
+    }
+    try {
+      const local = await listLocalSnapshotSummaries("");
+      for (const h of local) add(h.id, false, h.label, resolveSnapshotSummary(h));
+    } catch (e) {
+      console.warn("local summary scan for claim cleanup failed", e);
+    }
+    if (authUser) {
+      try {
+        const remote = await listSnapshotSummariesRemote("");
+        for (const r of remote) add(r.id, true, r.label, resolveSnapshotSummary(r));
+      } catch (e) {
+        console.warn("remote summary scan for claim cleanup failed", e);
+      }
+    }
+    const open = overwriteTargetRef.current;
+    let patched = 0;
+    for (const c of candidates.values()) {
+      // The open document (and its save target) is patched directly by
+      // removePoolRowsFromOpenDocument / applyPaidStatus.
+      if (open && Number(open.id) === c.id && (open.remote === true) === c.remote) continue;
+      if (c.remote && !authUser) continue;
+      try {
+        const raw = c.remote
+          ? await loadSnapshotRemote(c.id)
+          : await invoke<string>("load_history", { id: c.id });
+        if (!raw) continue;
+        const base = JSON.parse(raw);
+        const next = documentWithoutPoolRows(base, targets);
+        if (next === base) continue;
+        const dataJson = JSON.stringify(next);
+        if (c.remote) {
+          await updateSnapshotRemote(c.id, c.label, "", dataJson);
+        } else {
+          await invoke("update_history_data", { id: c.id, dataJson });
+        }
+        const summary = buildSnapshotSummary(next);
+        setHistoryList((prev) => prev.map((h: any) => (
+          Number(h.id) === c.id && (h.remote === true) === c.remote
+            ? { ...h, ...summaryEntryFields(summary), ...(h.data_json ? { data_json: dataJson } : {}) }
+            : h
+        )));
+        patched += 1;
+      } catch (e) {
+        console.error("detach released pool row from saved document failed", c, e);
+      }
+    }
+    if (patched > 0) {
+      try { await loadSavedDocsIndex(); } catch {}
+      invalidateView("history", "suppliers");
+    }
+    return patched;
+  };
+
+  const rowsWithoutReleaseConflicts = (rows: any[], conflicts: { uuid: string; owner: string }[]): any[] => {
+    if (!conflicts.length) return rows.filter(Boolean);
+    const blocked = new Set(conflicts.map((c) => String(c.uuid || "").trim().toUpperCase()).filter(Boolean));
+    return rows.filter((r) => r && (!r.uuid || !blocked.has(String(r.uuid).trim().toUpperCase())));
+  };
+
+  const detachReleasedPoolRows = async (rows: any[]) => {
+    const targets = rows.filter(Boolean);
+    if (!targets.length) return;
+    await removePoolRowsFromOpenDocument(targets);
+    await detachPoolRowsFromSavedDocuments(targets);
+  };
+
   const paidDateLabel = (at: string): string => {
     if (!at) return "";
     const d = new Date(at);
@@ -9378,6 +9534,10 @@ function App() {
         const releaseResult = await releasePoolRows(rows);
         released = releaseResult.released;
         releaseConflicts = releaseResult.conflicts;
+        const releasedRows = rowsWithoutReleaseConflicts(rows, releaseConflicts);
+        if (releasedRows.length) {
+          try { await detachPoolRowsFromSavedDocuments(releasedRows); } catch {}
+        }
         invalidateView("history");
       }
       // Rebuild the supplier/double-pay index so the new status is reflected
@@ -9413,6 +9573,11 @@ function App() {
       // Remove a false/stale local attachment from the open document either way;
       // if another document owns the cloud claim, this document never owned it.
       await removePoolRowsFromOpenDocument([p]);
+      // Also scrub the released claim from any other saved document that still
+      // references this invoice, so it cannot keep blocking a new document with
+      // a stale duplicate-payment warning.
+      const releasedRows = rowsWithoutReleaseConflicts([p], result.conflicts);
+      if (releasedRows.length) await detachPoolRowsFromSavedDocuments(releasedRows);
       if (result.conflicts.length > 0) {
         const owner = result.conflicts[0].owner;
         showAlert(owner
@@ -9606,6 +9771,7 @@ function App() {
   const showEtaResults = (results: any[], silent = false) => {
     setEtaResult(results);
     setResultSearch("");
+    setResultLimit(60);
     if (!silent) setShowEtaResult(true);
     // Persist the ETA line descriptions onto the invoice rows so the queue can
     // show them after the document is reopened (validation results are not
@@ -9613,13 +9779,20 @@ function App() {
     try {
       const current = formRef.current;
       let changed = false;
+      const byNo = new Map<string, any[]>();
+      for (const r of results || []) {
+        const no = String(r?.invoice?.invoice_id || "");
+        if (!no) continue;
+        const list = byNo.get(no);
+        if (list) list.push(r); else byNo.set(no, [r]);
+      }
       const invoices = (current.invoices ?? []).map((inv: any) => {
         if (String(inv.description || "").trim()) return inv;
-        const match = results.find((r: any) => {
-          const sameNo = String(r?.invoice?.invoice_id || "") === String(inv.invoice_no || "");
+        const candidates = byNo.get(String(inv.invoice_no || "")) || [];
+        const match = candidates.find((r: any) => {
           const rSeller = String(r?.invoice?.seller_tax_id || "").trim();
           const iSeller = String(inv.seller_tax_id || "").trim();
-          return sameNo && (!rSeller || !iSeller || rSeller === iSeller);
+          return !rSeller || !iSeller || rSeller === iSeller;
         });
         const desc = Array.from(new Set(
           (match?.invoice?.lines || [])
@@ -10128,8 +10301,11 @@ function App() {
       if (deletedNow && p) {
         // Remove the claim from the open document (and its saved snapshot)
         // before the alert, so I don't leave a stale pill pointing at a
-        // pool invoice that no longer exists.
+        // pool invoice that no longer exists. Other saved documents that still
+        // reference it are cleaned too, so duplicate-payment checks do not keep
+        // pointing at the deleted pool row.
         await removePoolRowsFromOpenDocument([p]);
+        await detachPoolRowsFromSavedDocuments([p]);
       }
       if (authUser) {
         if (isAdminUser) {
@@ -10856,19 +11032,14 @@ function App() {
                 style={{width:'100%',boxSizing:'border-box'}}
                 placeholder={t("搜索发票ID或卖方...", "Search invoices...")}
                 value={resultSearch}
-                onChange={e => setResultSearch(e.target.value)}
+                onChange={e => { setResultSearch(e.target.value); setResultLimit(60); }}
               />
             </div>
 
             {(() => {
-              const rq = resultSearch.trim().toLowerCase();
-              const shownResults = rq ? etaResult.filter((r: any) => {
-                const hay = [r.invoice.invoice_id || "", r.invoice.seller_name || "", r.invoice.seller_tax_id || ""].join(" ").toLowerCase();
-                return hay.includes(rq);
-              }) : etaResult;
-              const totalErrors = shownResults.reduce((s: number, r: any) => s + r.issues.filter((i: any) => i.severity === "error").length, 0);
-              const totalWarnings = shownResults.reduce((s: number, r: any) => s + r.issues.filter((i: any) => i.severity === "warning").length, 0);
-              const allValid = shownResults.every((r: any) => r.is_valid);
+              const totalErrors = shownEtaResults.reduce((s: number, r: any) => s + (r.issues || []).filter((i: any) => i.severity === "error").length, 0);
+              const totalWarnings = shownEtaResults.reduce((s: number, r: any) => s + (r.issues || []).filter((i: any) => i.severity === "warning").length, 0);
+              const allValid = shownEtaResults.length > 0 && shownEtaResults.every((r: any) => r.is_valid);
               return (
                 <div className="val-summary">
                   <div className={`val-tile ${allValid ? 'pass' : 'fail'}`}>
@@ -10888,15 +11059,10 @@ function App() {
             })()}
 
             <div className="eta-result-list">
-              {(() => {
-                const rq = resultSearch.trim().toLowerCase();
-                const shownResults = rq ? etaResult.filter((r: any) => {
-                  const hay = [r.invoice.invoice_id || "", r.invoice.seller_name || "", r.invoice.seller_tax_id || ""].join(" ").toLowerCase();
-                  return hay.includes(rq);
-                }) : etaResult;
-                return shownResults.map((r: any, idx: number) => {
-                const errorCount = r.issues.filter((i: any) => i.severity === "error").length;
-                const warnCount = r.issues.filter((i: any) => i.severity === "warning").length;
+              {shownEtaResults.slice(0, resultLimit).map((r: any, idx: number) => {
+                const issues = r.issues || [];
+                const errorCount = issues.filter((i: any) => i.severity === "error").length;
+                const warnCount = issues.filter((i: any) => i.severity === "warning").length;
                 const cardCls = r.is_valid ? "ok" : errorCount > 0 ? "bad" : "warn";
                 return (
                 <div key={idx} className={`hc-item val-card ${cardCls}`}>
@@ -10923,11 +11089,11 @@ function App() {
                         <span className="hc-info">WHT <b>{r.invoice.total_wht.toFixed(2)}</b></span>
                         <span className="hc-info">{t("合计", "Total")} <b>{r.invoice.grand_total.toFixed(2)}</b></span>
                       </div>
-                      {r.issues.length === 0 ? (
+                      {issues.length === 0 ? (
                         <div className="val-passed">✓ {t("所有检查均通过", "All checks passed")}</div>
                       ) : (
                         <div className="val-issues">
-                          {r.issues.map((issue: any, i: number) => (
+                          {issues.map((issue: any, i: number) => (
                             <div key={i} className={`val-issue ${issue.severity === 'error' ? 'error' : 'warning'}`}>
                               <span className="mk">{issue.severity === 'error' ? '✗' : '⚠'}</span>
                               <div>
@@ -10943,8 +11109,12 @@ function App() {
                   </div>
                 </div>
                 );
-                });
-              })()}
+              })}
+              {shownEtaResults.length > resultLimit && (
+                <button className="hc-btn" onClick={() => setResultLimit(n => n + 60)}>
+                  {t("显示更多", "Show more")} ({shownEtaResults.length - resultLimit})
+                </button>
+              )}
             </div>
           </div>
         </div>

@@ -1201,6 +1201,64 @@ pub fn list_pool(conn: &Connection) -> Result<Vec<PoolInvoice>, String> {
     Ok(result)
 }
 
+/// Fetch full pool rows only for the given local row ids. Validation needs
+/// `raw_xml`/`lines_json` for the attached invoices only; loading every pool
+/// row (including raw XML) made the validation window very slow on large pools.
+pub fn list_pool_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<PoolInvoice>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, invoice_id, uuid, seller_tax_id, seller_name, buyer_tax_id, buyer_name, issue_date, currency, net_amount, total_vat, total_wht, grand_total, lines_json, raw_xml, file_name, doc_status, status, used_by_snapshot_id, used_by_label, delete_requested_at, delete_requested_by, created_at, exchange_rate, doc_kind, references_json, credit_target_uuid FROM eta_invoices WHERE id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok(PoolInvoice {
+                    id: row.get(0)?,
+                    invoice_id: row.get(1)?,
+                    uuid: row.get(2)?,
+                    seller_tax_id: row.get(3)?,
+                    seller_name: row.get(4)?,
+                    buyer_tax_id: row.get(5)?,
+                    buyer_name: row.get(6)?,
+                    issue_date: row.get(7)?,
+                    currency: row.get(8)?,
+                    net_amount: row.get(9)?,
+                    total_vat: row.get(10)?,
+                    total_wht: row.get(11)?,
+                    grand_total: row.get(12)?,
+                    lines_json: row.get(13)?,
+                    raw_xml: row.get(14)?,
+                    file_name: row.get(15)?,
+                    doc_status: {
+                        let s: String = row.get(16)?;
+                        if s.is_empty() { "Valid".to_string() } else { s }
+                    },
+                    status: row.get(17)?,
+                    used_by_snapshot_id: row.get(18)?,
+                    used_by_label: row.get(19)?,
+                    delete_requested_at: row.get(20)?,
+                    delete_requested_by: row.get(21)?,
+                    created_at: row.get(22)?,
+                    exchange_rate: row.get(23).unwrap_or(0.0),
+                    doc_kind: row.get(24).unwrap_or_default(),
+                    references_json: row.get(25).unwrap_or_else(|_| "[]".to_string()),
+                    credit_target_uuid: row.get(26).ok(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            result.push(row.map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(result)
+}
+
 /// Fetch full pool rows only for the given ETA uuids. Used so the sync can pull
 /// the (large) `raw_xml`/`lines_json` payload for just the rows it is about to
 /// push, instead of shipping the whole pool into the UI.
@@ -2583,6 +2641,25 @@ mod pool_supersede_tests {
             params![uuid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).unwrap()
+    }
+
+    #[test]
+    fn list_pool_by_ids_fetches_only_requested_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let first = match add_to_pool(&conn, &sample("INV-ID1", "42345678-1234-1234-1234-123456789012", "Valid"), "<xml>one</xml>", "one.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        let second = match add_to_pool(&conn, &sample("INV-ID2", "52345678-1234-1234-1234-123456789012", "Valid"), "<xml>two</xml>", "two.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        let only = list_pool_by_ids(&conn, &[second]).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].id, second);
+        assert_eq!(only[0].raw_xml, "<xml>two</xml>");
+        let both = list_pool_by_ids(&conn, &[first, second]).unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(list_pool_by_ids(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

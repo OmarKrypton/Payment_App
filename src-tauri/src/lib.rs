@@ -510,19 +510,29 @@ fn list_pool_delete_requests(state: tauri::State<'_, DbState>) -> Result<Vec<his
     history::list_pool_delete_requests(conn)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json: String) -> Result<Vec<eta_xml::ValidationResult>, String> {
-    let guard = state.0.lock().map_err(|e| e.to_string())?;
-    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
-    let pool = history::list_pool(conn)?;
-    let cancellations = history::credit_cancellations(conn)?;
+    // Load only the requested pool rows (plus cancellation metadata) while
+    // holding the DB lock, then parse/validate after releasing it so a large
+    // pool or heavy XML does not stall the UI or other DB commands.
+    let (rows, cancellations) = {
+        let guard = state.0.lock().map_err(|e| e.to_string())?;
+        let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+        let rows = history::list_pool_by_ids(conn, &ids)?;
+        let cancellations = history::credit_cancellations(conn)?;
+        (rows, cancellations)
+    };
+    let mut pool_by_id = std::collections::HashMap::new();
+    for row in rows {
+        pool_by_id.insert(row.id, row);
+    }
     let mut results = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for pool_id in &ids {
         if !seen_ids.insert(*pool_id) {
             continue;
         }
-        let pool_inv = pool.iter().find(|p| p.id == *pool_id)
+        let pool_inv = pool_by_id.get(pool_id)
             .ok_or_else(|| format!("Pool row {} not found", pool_id))?;
 
         // Re-parse the original XML when available so results are always fresh,
