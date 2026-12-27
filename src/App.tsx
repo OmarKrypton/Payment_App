@@ -7,7 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, claimPoolInvoiceRemoteDetailed, releasePoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, claimPoolInvoiceRemoteDetailed, releasePoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listWhtCertImagesMetaRemote, getWhtCertImageRemote, upsertWhtCertImageRemote, deleteWhtCertImageRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -329,6 +329,123 @@ function normalizeTaxIdMap<T>(raw: Record<string, T> | null | undefined): Record
   for (const [key, value] of Object.entries(raw || {})) out[normalizeTaxIdKey(key)] = value;
   return out;
 }
+
+type WhtCertImageMetaMap = Record<string, { mime_type: string; updated_at?: string; pending?: boolean }>;
+type CertEditorState = {
+  taxId: string; name: string; validUntil: string;
+  imageBase64?: string; imageMime?: string; imageName?: string;
+  imageRemoved?: boolean; imageBusy?: boolean; imageError?: string;
+};
+type CachedWhtCertImage = { taxId: string; mimeType: string; base64: string; updatedAt: string };
+
+const WHT_IMAGE_DB = "vouchify-wht-cert-images";
+let whtImageDbPromise: Promise<IDBDatabase> | null = null;
+const openWhtImageDb = (): Promise<IDBDatabase> => {
+  if (whtImageDbPromise) return whtImageDbPromise;
+  whtImageDbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB unavailable")); return; }
+    const req = indexedDB.open(WHT_IMAGE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("images")) db.createObjectStore("images", { keyPath: "taxId" });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Could not open image cache"));
+  });
+  return whtImageDbPromise;
+};
+const getCachedWhtCertImage = async (taxId: string): Promise<CachedWhtCertImage | null> => {
+  try {
+    const db = await openWhtImageDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction("images", "readonly");
+      const req = tx.objectStore("images").get(normalizeTaxIdKey(taxId));
+      req.onsuccess = () => resolve((req.result as CachedWhtCertImage) || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch { return null; }
+};
+const putCachedWhtCertImage = async (entry: CachedWhtCertImage): Promise<void> => {
+  const db = await openWhtImageDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("images", "readwrite");
+    tx.objectStore("images").put(entry);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("Image cache write aborted"));
+  });
+};
+const deleteCachedWhtCertImage = async (taxId: string): Promise<void> => {
+  try {
+    const db = await openWhtImageDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction("images", "readwrite");
+      tx.objectStore("images").delete(normalizeTaxIdKey(taxId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {}
+};
+const readImageBitmap = async (file: File): Promise<{ source: CanvasImageSource; width: number; height: number; cleanup: () => void }> => {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bmp = await createImageBitmap(file, { imageOrientation: "from-image" } as any);
+      return { source: bmp, width: bmp.width, height: bmp.height, cleanup: () => bmp.close() };
+    } catch {}
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not read this image"));
+      el.src = url;
+    });
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight, cleanup: () => URL.revokeObjectURL(url) };
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  }
+};
+// The image is kept as a small JPEG in the database row (not Supabase Storage).
+// Phone photos are usually several megabytes; resize + iterative quality reduction
+// keeps each certificate comfortably under the 700,000-char SQL constraint.
+const compressWhtCertImage = async (file: File): Promise<{ mime: string; base64: string }> => {
+  if (!file.type.startsWith("image/")) throw new Error("Please choose an image file");
+  if (file.size > 15 * 1024 * 1024) throw new Error("Image is too large (max 15 MB)");
+  const bitmap = await readImageBitmap(file);
+  try {
+    const maxSideStart = 1600;
+    let maxSide = maxSideStart;
+    let best = "";
+    for (let pass = 0; pass < 7; pass++) {
+      const ratio = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * ratio));
+      const h = Math.max(1, Math.round(bitmap.height * ratio));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Could not prepare the image");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bitmap.source, 0, 0, w, h);
+      const qualities = [0.82, 0.72, 0.6, 0.48];
+      for (const q of qualities) {
+        const dataUrl = canvas.toDataURL("image/jpeg", q);
+        const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+        best = b64;
+        if (b64.length <= 500000) return { mime: "image/jpeg", base64: b64 };
+      }
+      maxSide = Math.round(maxSide * 0.78);
+    }
+    if (best && best.length <= 690000) return { mime: "image/jpeg", base64: best };
+    throw new Error("Compressed image is still too large; please crop or resize it first");
+  } finally {
+    bitmap.cleanup();
+  }
+};
 
 // Import service names embed the seller tax id as "TAX ID: XXXXXXXXX". The tax
 // id is always 9 digits; take exactly those nine and ignore any other numbers.
@@ -1893,13 +2010,14 @@ type SuppliersTabApi = {
   markSupplierFreeZone: (taxId: string, name: string) => void | Promise<void>;
   saveSupplierEditor: () => void | Promise<void>;
   saveCertEditor: () => void | Promise<void>;
+  loadCertImage: (taxId: string) => Promise<{ mimeType: string; base64: string } | null>;
   showHistoryModal: () => void;
   openDocumentBySerial: (serial: string) => void | Promise<void>;
 };
 
 const SuppliersTab = memo(function SuppliersTab({
   t, supplierData, suppliersLoading, supplierSearch, setSupplierSearch, supplierFilter, setSupplierFilter,
-  supplierVisible, setSupplierVisible, whtCerts, hiddenButtons, vatPopover, setVatPopover,
+  supplierVisible, setSupplierVisible, whtCerts, whtCertImages, hiddenButtons, vatPopover, setVatPopover,
   supplierEditor, setSupplierEditor, certEditor, setCertEditor, api,
 }: {
   t: (zh: string, en: string) => string;
@@ -1912,15 +2030,34 @@ const SuppliersTab = memo(function SuppliersTab({
   supplierVisible: number;
   setSupplierVisible: Dispatch<SetStateAction<number>>;
   whtCerts: Record<string, { valid_until: string; supplier_name?: string }>;
+  whtCertImages: WhtCertImageMetaMap;
   hiddenButtons: HiddenButtons;
   vatPopover: { taxId: string; rate: string; items: { kind: string; count: number }[] } | null;
   setVatPopover: Dispatch<SetStateAction<{ taxId: string; rate: string; items: { kind: string; count: number }[] } | null>>;
   supplierEditor: { taxId: string; name: string; lockTaxId?: boolean } | null;
   setSupplierEditor: Dispatch<SetStateAction<{ taxId: string; name: string; lockTaxId?: boolean } | null>>;
-  certEditor: { taxId: string; name: string; validUntil: string } | null;
-  setCertEditor: Dispatch<SetStateAction<{ taxId: string; name: string; validUntil: string } | null>>;
+  certEditor: CertEditorState | null;
+  setCertEditor: Dispatch<SetStateAction<CertEditorState | null>>;
   api: { current: SuppliersTabApi };
 }) {
+  const [certViewer, setCertViewer] = useState<{ taxId: string; name: string; src?: string; loading: boolean; error?: string } | null>(null);
+  const certImageMetaFor = (taxId: string) => whtCertImages[normalizeTaxIdKey(taxId)] || whtCertImages[taxId];
+  const viewCertImage = async (taxId: string, name: string) => {
+    const key = normalizeTaxIdKey(taxId);
+    setCertViewer({ taxId: key, name, loading: true });
+    try {
+      const img = await api.current.loadCertImage(key);
+      setCertViewer(prev => {
+        if (!prev || prev.taxId !== key) return prev;
+        if (!img) return { ...prev, loading: false, error: t("未找到证明图片", "No certificate image found") };
+        return { ...prev, loading: false, src: `data:${img.mimeType};base64,${img.base64}` };
+      });
+    } catch (e: any) {
+      setCertViewer(prev => prev && prev.taxId === key
+        ? { ...prev, loading: false, error: e?.message || t("加载证明图片失败", "Could not load certificate image") }
+        : prev);
+    }
+  };
   const certStatus = (taxId: string): { level: "valid" | "soon" | "expired" | "missing"; validUntil: string } => {
     const c = whtCerts[taxId];
     if (!c || !c.valid_until) return { level: "missing", validUntil: "" };
@@ -2155,6 +2292,11 @@ const SuppliersTab = memo(function SuppliersTab({
                         {t("WHT 证明", "WHT certificate")}
                       </button>
                     )}
+                    {certImageMetaFor(s.taxId) && (
+                      <button className="hc-btn" onClick={() => void viewCertImage(s.taxId, s.name || s.poolName)}>
+                        {t("查看证明图片", "View certificate")}
+                      </button>
+                    )}
                   </div>
                   {!isFreeZoneTaxId(s.taxId) && (supplierIsWhtFree(s) || s.whtCert || whtCerts[s.taxId]) && (() => {
                       const st = certStatus(s.taxId);
@@ -2168,6 +2310,7 @@ const SuppliersTab = memo(function SuppliersTab({
                             <strong>{t("免税证明有效期", "Certificate validity")}</strong>
                             <span className="supplier-cert-sub">
                               {st.validUntil ? `${t("有效期至", "valid until")} ${st.validUntil}` : t("未登记有效期", "no validity date recorded")}
+                              {certImageMetaFor(s.taxId) ? ` · ${t("已附证明图片", "certificate image attached")}` : ` · ${t("未附证明图片", "no certificate image")}`}
                             </span>
                           </div>
                           <span className={`supplier-cert-badge ${st.level}`}>{label}</span>
@@ -2257,12 +2400,126 @@ const SuppliersTab = memo(function SuppliersTab({
                   onChange={e => setCertEditor({ ...certEditor, validUntil: e.target.value })}
                 />
               </div>
+              <div className="field">
+                <label className="field-label">{t("免税证明图片", "Certificate image")}</label>
+                {(() => {
+                  const key = normalizeTaxIdKey(certEditor.taxId);
+                  const hasExisting = !!whtCertImages[key];
+                  const preview = certEditor.imageBase64
+                    ? `data:${certEditor.imageMime || "image/jpeg"};base64,${certEditor.imageBase64}`
+                    : "";
+                  const onPickImage = async (file: File | undefined) => {
+                    if (!file) return;
+                    setCertEditor({ ...certEditor, imageBusy: true, imageError: "" });
+                    try {
+                      const out = await compressWhtCertImage(file);
+                      setCertEditor(prev => prev ? {
+                        ...prev, imageBusy: false, imageError: "",
+                        imageBase64: out.base64, imageMime: out.mime, imageName: file.name, imageRemoved: false,
+                      } : prev);
+                    } catch (err: any) {
+                      setCertEditor(prev => prev ? {
+                        ...prev, imageBusy: false,
+                        imageError: err?.message || t("无法处理图片", "Could not process this image"),
+                      } : prev);
+                    }
+                  };
+                  return (
+                    <>
+                      {preview ? (
+                        <div style={{border:'1px solid var(--border)', borderRadius:8, padding:8, background:'var(--bg-subtle)', marginBottom:8}}>
+                          <img src={preview} alt={certEditor.imageName || "WHT certificate"}
+                            style={{display:'block', width:'100%', maxHeight:220, objectFit:'contain', borderRadius:4, background:'#fff'}} />
+                          <div style={{fontSize:11, color:'var(--text-muted)', marginTop:6}}>
+                            {certEditor.imageName || t("新证明图片", "New certificate image")}
+                          </div>
+                        </div>
+                      ) : certEditor.imageRemoved ? (
+                        <div style={{fontSize:12, color:'var(--text-muted)', marginBottom:8}}>
+                          {t("保存后将删除当前证明图片。", "The current certificate image will be removed when you save.")}
+                        </div>
+                      ) : hasExisting ? (
+                        <div style={{fontSize:12, color:'var(--text-muted)', marginBottom:8}}>
+                          {t("已保存证明图片，选择新图片可替换。", "A certificate image is already saved; choose a new image to replace it.")}
+                        </div>
+                      ) : (
+                        <div style={{fontSize:12, color:'var(--text-muted)', marginBottom:8}}>
+                          {t("尚未附证明图片。", "No certificate image attached yet.")}
+                        </div>
+                      )}
+                      <div style={{display:'flex', gap:8, flexWrap:'wrap', alignItems:'center'}}>
+                        <label className="hc-btn" style={{cursor: certEditor.imageBusy ? 'wait' : 'pointer', margin:0, opacity: certEditor.imageBusy ? 0.6 : 1}}>
+                          {certEditor.imageBusy
+                            ? t("处理中…", "Processing…")
+                            : preview || (hasExisting && !certEditor.imageRemoved)
+                              ? t("更换图片", "Replace image")
+                              : t("选择图片", "Choose image")}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={!!certEditor.imageBusy}
+                            style={{display:'none'}}
+                            onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; void onPickImage(f); }}
+                          />
+                        </label>
+                        {(preview || (hasExisting && !certEditor.imageRemoved)) && (
+                          <button type="button" className="hc-btn"
+                            disabled={!!certEditor.imageBusy}
+                            onClick={() => setCertEditor({ ...certEditor, imageBase64: undefined, imageMime: undefined, imageName: undefined, imageRemoved: true, imageError: "" })}>
+                            {t("移除图片", "Remove image")}
+                          </button>
+                        )}
+                      </div>
+                      {certEditor.imageError && (
+                        <div style={{fontSize:11, color:'var(--red, #d33)', marginTop:6}}>{certEditor.imageError}</div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
               <div style={{fontSize:11,color:'var(--text-muted)',marginTop:2}}>
-                {t("免税证明每年年底失效，供应商续期后在此登记新的有效期。", "WHT-free certificates expire at year end; record the renewed validity date here.")}
+                {t("免税证明每年年底失效，供应商续期后在此登记新的有效期。图片会在本机压缩后保存。", "WHT-free certificates expire at year end; record the renewed validity date here. Images are compressed on this device.")}
               </div>
               <div style={{display:'flex',gap:8,justifyContent:'flex-end',marginTop:14}}>
-                <button className="btn-load" onClick={() => setCertEditor(null)}>{t("取消", "Cancel")}</button>
-                <button className="btn-add" onClick={() => api.current.saveCertEditor()}>{t("保存", "Save")}</button>
+                <button className="btn-load" disabled={!!certEditor.imageBusy} onClick={() => setCertEditor(null)}>{t("取消", "Cancel")}</button>
+                <button className="btn-add" disabled={!!certEditor.imageBusy} onClick={() => api.current.saveCertEditor()}>{t("保存", "Save")}</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {certViewer && (
+          <div className="modal-overlay" style={{position:'fixed', zIndex:12000}} onClick={() => setCertViewer(null)}>
+            <div className="modal" style={{width:'min(920px, 92vw)', maxWidth:'92vw'}} onClick={e => e.stopPropagation()}>
+              <div className="modal-header">
+                <h3>{t("WHT 免税证明图片", "WHT Certificate Image")}{certViewer.name ? ` · ${certViewer.name}` : ""}</h3>
+                <button className="modal-close" onClick={() => setCertViewer(null)}>✕</button>
+              </div>
+              <div style={{minHeight:180, display:'flex', alignItems:'center', justifyContent:'center', background:'var(--bg-subtle)', borderRadius:8, padding:12}}>
+                {certViewer.loading ? (
+                  <div style={{color:'var(--text-muted)'}}>{t("正在加载证明图片…", "Loading certificate image…")}</div>
+                ) : certViewer.error ? (
+                  <div style={{color:'var(--red, #d33)', textAlign:'center'}}>
+                    {certViewer.error}
+                    <div style={{marginTop:10}}>
+                      <button className="hc-btn" onClick={() => void viewCertImage(certViewer.taxId, certViewer.name)}>{t("重试", "Retry")}</button>
+                    </div>
+                  </div>
+                ) : certViewer.src ? (
+                  <img src={certViewer.src} alt={t("WHT 免税证明", "WHT-free certificate")}
+                    style={{display:'block', maxWidth:'100%', maxHeight:'72vh', objectFit:'contain', borderRadius:4, background:'#fff'}} />
+                ) : null}
+              </div>
+              <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', marginTop:12, gap:8}}>
+                <span style={{fontSize:11, color:'var(--text-muted)'}}>{t("税号", "TAX ID")}: {certViewer.taxId}</span>
+                <div style={{display:'flex', gap:8}}>
+                  {certViewer.src && (
+                    <a className="hc-btn" style={{textDecoration:'none'}} href={certViewer.src} download={`WHT-${certViewer.taxId}.jpg`}>
+                      {t("下载图片", "Download")}
+                    </a>
+                  )}
+                  <button className="hc-btn pri" onClick={() => setCertViewer(null)}>{t("关闭", "Close")}</button>
+                </div>
               </div>
             </div>
           </div>
@@ -2516,7 +2773,10 @@ function App() {
   const [whtCerts, setWhtCerts] = useState<Record<string, { valid_until: string; supplier_name?: string }>>(() => {
     try { return normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_certs") || "{}")); } catch { return {}; }
   });
-  const [certEditor, setCertEditor] = useState<{ taxId: string; name: string; validUntil: string } | null>(null);
+  const [whtCertImages, setWhtCertImages] = useState<WhtCertImageMetaMap>(() => {
+    try { return normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_cert_images_meta") || "{}")); } catch { return {}; }
+  });
+  const [certEditor, setCertEditor] = useState<CertEditorState | null>(null);
   const [vatPopover, setVatPopover] = useState<{ taxId: string; rate: string; items: { kind: string; count: number }[] } | null>(null);
   const [showRemainderPicker, setShowRemainderPicker] = useState(false);
   const [remainderSearch, setRemainderSearch] = useState("");
@@ -7862,19 +8122,64 @@ function App() {
   // ── WHT-free certificate validity ──
   const loadWhtCerts = async () => {
     let map: Record<string, { valid_until: string; supplier_name?: string }> = {};
-    try {
-      if (authUser) {
+    let imageMeta: WhtCertImageMetaMap = {};
+    try { imageMeta = normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_cert_images_meta") || "{}")); } catch {}
+    if (authUser) {
+      try {
         const rows = await listWhtCertsRemote();
         for (const r of rows) map[normalizeTaxIdKey(r.tax_id)] = { valid_until: r.valid_until, supplier_name: r.supplier_name };
-      } else {
-        map = normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_certs") || "{}"));
+      } catch (e) {
+        console.error("loadWhtCerts failed", e);
+        try { map = normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_certs") || "{}")); } catch {}
       }
-    } catch (e) {
-      console.error("loadWhtCerts failed", e);
+      try {
+        const rows = await listWhtCertImagesMetaRemote();
+        const remote: WhtCertImageMetaMap = {};
+        for (const r of rows) remote[normalizeTaxIdKey(r.tax_id)] = { mime_type: r.mime_type || "image/jpeg", updated_at: r.updated_at };
+        // Keep offline/pending entries visible until they can be uploaded.
+        for (const [key, meta] of Object.entries(imageMeta)) {
+          if (meta?.pending && !remote[key]) remote[key] = meta;
+        }
+        imageMeta = remote;
+      } catch (e) {
+        // Metadata is optional; an un-run migration must not break certificates.
+        console.error("loadWhtCertImagesMeta failed", e);
+      }
+    } else {
       try { map = normalizeTaxIdMap(JSON.parse(localStorage.getItem("wht_certs") || "{}")); } catch {}
     }
     setWhtCerts(map);
+    setWhtCertImages(imageMeta);
     try { localStorage.setItem("wht_certs", JSON.stringify(map)); } catch {}
+    try { localStorage.setItem("wht_cert_images_meta", JSON.stringify(imageMeta)); } catch {}
+  };
+
+  const loadWhtCertImage = async (taxId: string): Promise<{ mimeType: string; base64: string } | null> => {
+    const key = normalizeTaxIdKey(taxId);
+    const meta = whtCertImages[key];
+    const cached = await getCachedWhtCertImage(key);
+    if (authUser && !meta?.pending) {
+      try {
+        const remote = await getWhtCertImageRemote(key);
+        if (remote?.image_base64) {
+          const updatedAt = remote.updated_at || new Date().toISOString();
+          const mimeType = remote.mime_type || "image/jpeg";
+          await putCachedWhtCertImage({ taxId: key, mimeType, base64: remote.image_base64, updatedAt }).catch(() => {});
+          setWhtCertImages(prev => {
+            const next = { ...prev, [key]: { mime_type: mimeType, updated_at: updatedAt } };
+            try { localStorage.setItem("wht_cert_images_meta", JSON.stringify(next)); } catch {}
+            return next;
+          });
+          return { mimeType, base64: remote.image_base64 };
+        }
+      } catch (e) {
+        console.error("loadWhtCertImage failed", e);
+        if (cached) return { mimeType: cached.mimeType, base64: cached.base64 };
+        throw e;
+      }
+    }
+    if (cached?.base64) return { mimeType: cached.mimeType, base64: cached.base64 };
+    return null;
   };
 
   // Warm the datasets that power the sidebar badges and quick search so they
@@ -7941,7 +8246,7 @@ function App() {
   const saveCertEditor = async () => {
     const ed = certEditor;
     if (!ed) return;
-    const taxId = ed.taxId.trim();
+    const taxId = normalizeTaxIdKey(ed.taxId.trim());
     const validUntil = ed.validUntil.trim();
     if (!taxId || !validUntil) {
       showAlert(t("请选择有效期", "Please choose a validity date"));
@@ -7950,12 +8255,56 @@ function App() {
     const next = { ...whtCerts, [taxId]: { valid_until: validUntil, supplier_name: ed.name || "" } };
     setWhtCerts(next);
     try { localStorage.setItem("wht_certs", JSON.stringify(next)); } catch {}
+
+    const hasNewImage = !!ed.imageBase64;
+    const shouldRemoveImage = !!ed.imageRemoved && !hasNewImage;
+    let nextImageMeta = { ...whtCertImages };
+    if (hasNewImage) {
+      const mime = ed.imageMime || "image/jpeg";
+      const updatedAt = new Date().toISOString();
+      try {
+        await putCachedWhtCertImage({ taxId, mimeType: mime, base64: ed.imageBase64 || "", updatedAt });
+      } catch (e) { console.error("cache WHT cert image failed", e); }
+      nextImageMeta[taxId] = { mime_type: mime, updated_at: updatedAt, pending: true };
+    } else if (shouldRemoveImage) {
+      await deleteCachedWhtCertImage(taxId);
+      delete nextImageMeta[taxId];
+    }
+    if (hasNewImage || shouldRemoveImage) {
+      setWhtCertImages(nextImageMeta);
+      try { localStorage.setItem("wht_cert_images_meta", JSON.stringify(nextImageMeta)); } catch {}
+    }
     setCertEditor(null);
     if (authUser) {
       try {
         await upsertWhtCertRemote({ tax_id: taxId, supplier_name: ed.name || "", valid_until: validUntil });
       } catch (e: any) {
         showAlert(`${t("同步失败", "Sync failed")}: ${e.message || e}`);
+      }
+      if (hasNewImage && ed.imageBase64) {
+        try {
+          const updatedAt = (await upsertWhtCertImageRemote({
+            tax_id: taxId, mime_type: ed.imageMime || "image/jpeg", image_base64: ed.imageBase64,
+          })) || nextImageMeta[taxId]?.updated_at || new Date().toISOString();
+          await putCachedWhtCertImage({ taxId, mimeType: ed.imageMime || "image/jpeg", base64: ed.imageBase64, updatedAt }).catch(() => {});
+          setWhtCertImages(prev => {
+            const n = { ...prev, [taxId]: { mime_type: ed.imageMime || "image/jpeg", updated_at: updatedAt } };
+            try { localStorage.setItem("wht_cert_images_meta", JSON.stringify(n)); } catch {}
+            return n;
+          });
+        } catch (e: any) {
+          console.error("upsertWhtCertImageRemote failed", e);
+          showAlert(t(
+            "证明日期已保存，但图片未能同步到云端。图片已保存在本机，请检查网络后重新保存。",
+            "The validity date was saved, but the image could not be synced to the cloud. It is cached on this device; check the network and save again."
+          ));
+        }
+      } else if (shouldRemoveImage) {
+        try {
+          await deleteWhtCertImageRemote(taxId);
+        } catch (e: any) {
+          console.error("deleteWhtCertImageRemote failed", e);
+        }
       }
     }
   };
@@ -9813,6 +10162,7 @@ function App() {
     markSupplierFreeZone,
     saveSupplierEditor,
     saveCertEditor,
+    loadCertImage: loadWhtCertImage,
     showHistoryModal,
     openDocumentBySerial,
   };
@@ -10134,6 +10484,7 @@ function App() {
             supplierVisible={supplierVisible}
             setSupplierVisible={setSupplierVisible}
             whtCerts={whtCerts}
+            whtCertImages={whtCertImages}
             hiddenButtons={hiddenButtons}
             vatPopover={vatPopover}
             setVatPopover={setVatPopover}

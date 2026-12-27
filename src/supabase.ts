@@ -1078,6 +1078,62 @@ export async function upsertWhtCertRemote(row: { tax_id: string; supplier_name: 
   if (error) throw error;
 }
 
+export interface WhtCertImageMeta {
+  tax_id: string;
+  mime_type: string;
+  updated_at: string;
+}
+
+export async function listWhtCertImagesMetaRemote(): Promise<WhtCertImageMeta[]> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { data, error } = await supabase
+    .from("wht_cert_images")
+    .select("tax_id, mime_type, updated_at")
+    .order("tax_id", { ascending: true });
+  if (error) throw error;
+  return (data || []) as WhtCertImageMeta[];
+}
+
+export async function getWhtCertImageRemote(taxId: string): Promise<{ mime_type: string; image_base64: string; updated_at: string } | null> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { data, error } = await supabase
+    .from("wht_cert_images")
+    .select("mime_type, image_base64, updated_at")
+    .eq("tax_id", taxId)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as any) || null;
+}
+
+export async function upsertWhtCertImageRemote(row: { tax_id: string; mime_type: string; image_base64: string }): Promise<string> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const updated_at = new Date().toISOString();
+  const { error } = await supabase
+    .from("wht_cert_images")
+    .upsert(
+      {
+        tax_id: row.tax_id,
+        mime_type: row.mime_type || "image/jpeg",
+        image_base64: row.image_base64,
+        updated_at,
+        updated_by: session.user.id,
+      },
+      { onConflict: "tax_id" }
+    );
+  if (error) throw error;
+  return updated_at;
+}
+
+export async function deleteWhtCertImageRemote(taxId: string): Promise<void> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const { error } = await supabase.from("wht_cert_images").delete().eq("tax_id", taxId);
+  if (error) throw error;
+}
+
 // ── Manually-added suppliers (shared across devices) ────────────────────────
 export interface ManualSupplierRow {
   tax_id: string;
