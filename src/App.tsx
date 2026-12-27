@@ -1584,6 +1584,24 @@ const poolRowForImportEntry = (e: any, pool: any[]): any | null => {
   return null;
 };
 
+const attachedImportEntryMatchesVisibleProvider = (e: any, row: any): boolean => {
+  if (!e || !row) return false;
+  const rawName = String(e.service_name || "").trim();
+  if (!rawName) return false;
+  const name = rawName.replace(/\s+/g, " ").toLowerCase();
+  const canonical = providerCodeCanonicalServiceName(row.seller_name, row.seller_tax_id, "")
+    .replace(/\s+/g, " ").toLowerCase();
+  if (canonical && name === canonical) return true;
+  const nameTax = taxIdDigits(extractTaxIdFromName(rawName));
+  const rowTax = taxIdDigits(row.seller_tax_id);
+  if (nameTax && rowTax) return nameTax === rowTax;
+  const sellerName = String(row.seller_name || "").trim().replace(/\s+/g, " ").toLowerCase();
+  if (sellerName.length >= 4 && name.includes(sellerName)) return true;
+  const invoiceId = String(row.invoice_id || "").trim();
+  if (invoiceId && serviceNameContainsInvoice(rawName, invoiceId)) return true;
+  return false;
+};
+
 const resolveImportEntrySeller = (e: any, pool: any[]): string => {
   if (!e) return "";
   const attached = !!(e.attached_invoice || e.attached_uuid);
@@ -1596,12 +1614,22 @@ const resolveImportEntrySeller = (e: any, pool: any[]): string => {
     return nameTax;
   }
   const row = poolRowForImportEntry(e, pool);
-  const fromPool = String(row?.seller_tax_id || "").trim();
-  if (fromPool) return fromPool;
+  if (row) {
+    const fromPool = String(row.seller_tax_id || "").trim();
+    if (fromPool && attachedImportEntryMatchesVisibleProvider(e, row)) return fromPool;
+    // A visible TAX ID is the identity shown to the user. Do not let a stale
+    // hidden attachment (for example an old loose "14-548" ⇢ "14" match)
+    // pull the document into an unrelated supplier's directory card.
+    if (nameTax) return nameTax;
+    return "";
+  }
   if (nameTax) return nameTax;
-  // Hidden seller fields are only a legacy fallback for a well-formed 9-digit
-  // id; corrupted/guessed values must not attach the document to a supplier.
-  return taxIdDigits(field).length === 9 ? field : "";
+  // Without a matching pool row, trust a legacy hidden field only when the
+  // attached invoice number is visibly present in the service name.
+  const attachedInvoice = String(e.attached_invoice || "").trim();
+  if (attachedInvoice && serviceNameContainsInvoice(String(e.service_name || ""), attachedInvoice)
+      && taxIdDigits(field).length === 9) return field;
+  return "";
 };
 
 // The seller tax id an import entry belongs to (explicit, or embedded in the name).
