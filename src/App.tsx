@@ -2631,6 +2631,8 @@ function App() {
   const [paidBusy, setPaidBusy] = useState(false);
   const [etaResult, setEtaResult] = useState<any[] | null>(null);
   const [showEtaResult, setShowEtaResult] = useState(false);
+  const [etaValidating, setEtaValidating] = useState(false);
+  const etaValidateSeqRef = useRef(0);
   const [invoiceQueueFilter, setInvoiceQueueFilter] = useState<"all" | "issues" | "passed" | "manual">("all");
   const [expandedQueueKey, setExpandedQueueKey] = useState<string | null>(null);
   // ── Daily Entries (journal documents from Daily Entries PDF reports) ──
@@ -5724,7 +5726,9 @@ function App() {
     formRef.current = { ...EMPTY_FORM };
     setComputed(EMPTY_CALC);
     setTab("bank");
+    etaValidateSeqRef.current += 1;
     setEtaResult(null);
+    setEtaValidating(false);
     setShowEtaResult(false);
     setResultSearch("");
     setOverwriteTarget(null);
@@ -6481,7 +6485,9 @@ function App() {
       const targetLabel = label || historyList.find(h => h.id === id && h.remote === remote)?.label || parsed.doc_serial || "";
       setOverwriteTarget({ id, label: targetLabel, remote });
       setTab(parsed.doc_type === "import" ? "import" : "bank");
+      etaValidateSeqRef.current += 1;
       setEtaResult(null);
+      setEtaValidating(false);
       setShowEtaResult(false);
       setResultSearch("");
       setDraftNo((parsed.doc_serial ? null : snapshotDraftNo(parsed)));
@@ -8724,24 +8730,61 @@ function App() {
     };
   };
 
+  // Resolve the pool row ids behind a document's attached rows. Uses the
+  // current pool snapshot so it can run before a background pool refresh.
+  const attachedPoolRowIds = (entries: any[], isImport: boolean): number[] => {
+    const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
+    return Array.from(new Set(entries
+      .filter((e: any) => e.attached_invoice && poolIds.has(e.attached_invoice))
+      .map((e: any) => {
+        const pi = e.attached_uuid
+          ? poolList.find((x: any) => x.uuid === e.attached_uuid)
+          : poolList.find((x: any) => x.invoice_id === e.attached_invoice &&
+              (isImport || !e.seller_tax_id || !x.seller_tax_id || x.seller_tax_id === e.seller_tax_id));
+        return pi?.id;
+      })
+      .filter((x): x is number => x != null)));
+  };
+
+  // Run validation for the given pool rows. Non-silent runs open the result
+  // modal right away with a loading state so the user gets immediate feedback
+  // while Rust parses and checks the attached invoices. A sequence token keeps
+  // an older slow response from replacing results the user just triggered.
+  const runPoolValidation = async (
+    ids: number[],
+    formJson: string,
+    opts: { silent?: boolean; isActive?: () => boolean } = {},
+  ): Promise<any[]> => {
+    const uniqueIds = Array.from(new Set(ids.filter((x): x is number => x != null)));
+    if (uniqueIds.length === 0) return [];
+    const seq = ++etaValidateSeqRef.current;
+    const silent = !!opts.silent;
+    if (!silent) {
+      setEtaValidating(true);
+      setEtaResult([]);
+      setResultSearch("");
+      setResultLimit(60);
+      setShowEtaResult(true);
+    }
+    try {
+      const results = await invoke<any[]>("validate_from_pool", { ids: uniqueIds, formJson });
+      if (seq !== etaValidateSeqRef.current || (opts.isActive && !opts.isActive())) return [];
+      if (results?.length) showEtaResults(results, silent);
+      else if (!silent) setShowEtaResult(false);
+      return results || [];
+    } finally {
+      if (seq === etaValidateSeqRef.current) setEtaValidating(false);
+    }
+  };
+
   // Validate every pool-attached entry currently in the document against the
   // document fields and open the validation result modal. Shared by the single
   // "Add" button and the "Attach Selected" batch button so both behave the same.
   const validateImportEntries = async (entries: any[]) => {
+    const poolRowIds = attachedPoolRowIds(entries, true);
+    if (poolRowIds.length === 0) return;
     try {
-      const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
-      const attached = entries.filter((e: any) => poolIds.has(e.attached_invoice));
-      if (attached.length === 0) return;
-      const poolRowIds = Array.from(new Set(attached.map((e: any) => {
-        const pi = e.attached_uuid
-          ? poolList.find((x: any) => x.uuid === e.attached_uuid)
-          : poolList.find((x: any) => x.invoice_id === e.attached_invoice);
-        return pi?.id;
-      }).filter((x): x is number => x != null)));
-      if (poolRowIds.length === 0) return;
-      const formJson = JSON.stringify(formRef.current);
-      const results = await invoke<any[]>("validate_from_pool", { ids: poolRowIds, formJson });
-      showEtaResults(results);
+      await runPoolValidation(poolRowIds, JSON.stringify(formRef.current));
     } catch (e: any) {
       showAlert(`${t("验证失败", "Validation failed")}: ${e.message || e}`);
     }
@@ -8754,28 +8797,20 @@ function App() {
   const validateAttachedInvoices = async () => {
     const cur: any = formRef.current;
     const isImp = cur.doc_type === "import";
+    const entries = isImp ? (cur.import_entries ?? []) : (cur.invoices ?? []);
     const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
-    const rows: { uuid?: string; no: string; seller: string }[] = (isImp ? (cur.import_entries ?? []) : (cur.invoices ?? []))
-      .filter((e: any) => e.attached_invoice && poolIds.has(e.attached_invoice))
-      .map((e: any) => ({ uuid: e.attached_uuid, no: e.attached_invoice, seller: e.seller_tax_id || "" }));
-    if (rows.length === 0) {
+    const attachedCount = entries.filter((e: any) => e.attached_invoice && poolIds.has(e.attached_invoice)).length;
+    if (attachedCount === 0) {
       showAlert(t("本文档没有可验证的已附加发票", "This document has no attached invoices to validate"));
       return;
     }
-    const poolRowIds = Array.from(new Set(rows.map(r => {
-      const pi = r.uuid
-        ? poolList.find((x: any) => x.uuid === r.uuid)
-        : poolList.find((x: any) => x.invoice_id === r.no && (isImp || x.seller_tax_id === r.seller));
-      return pi?.id;
-    }).filter((x): x is number => x != null)));
+    const poolRowIds = attachedPoolRowIds(entries, isImp);
     if (poolRowIds.length === 0) {
       showAlert(t("在发票池中找不到已附加的发票", "Attached invoices were not found in the pool"));
       return;
     }
     try {
-      const formJson = JSON.stringify(cur);
-      const results = await invoke<any[]>("validate_from_pool", { ids: poolRowIds, formJson });
-      showEtaResults(results);
+      await runPoolValidation(poolRowIds, JSON.stringify(cur));
     } catch (e: any) {
       showAlert(`${t("验证失败", "Validation failed")}: ${e.message || e}`);
     }
@@ -8926,8 +8961,11 @@ function App() {
       return;
     }
     await markPoolRowUsedAfterClaim(p, serial, pre.claimedRemote);
-    await loadPool();
-    await validateImportEntries(nextEntries);
+    // Start validation right away (the modal opens with a loading state) and
+    // refresh/sync the pool in the background instead of delaying the results.
+    const validation = validateImportEntries(nextEntries);
+    void loadPool();
+    await validation;
   };
 
   const attachBatchImportEntriesFromPool = async (rowIds: number[]) => {
@@ -8965,8 +9003,13 @@ function App() {
     const allowed: { p: any; idx: number; claimedRemote: boolean }[] = [];
     const conflictOwners: string[] = [];
     let conflictCount = 0;
-    for (const c of candidateList) {
-      const pre = await precheckPoolRowClaim(c.p, serial);
+    // Check ownership in parallel: attaching a batch used to wait for one
+    // sequential network round-trip per invoice before showing validation.
+    const checks = await Promise.all(candidateList.map(async c => ({
+      c,
+      pre: await precheckPoolRowClaim(c.p, serial),
+    })));
+    for (const { c, pre } of checks) {
       if (!pre.ok) {
         conflictCount += 1;
         conflictOwners.push(pre.owner);
@@ -9026,8 +9069,9 @@ function App() {
     for (const c of allowed) {
       if (c.claimedRemote && c.p.uuid) await ackPendingPoolClaimLabel(c.p.uuid, serial);
     }
-    await loadPool();
-    await validateImportEntries(entries);
+    const validation = validateImportEntries(entries);
+    void loadPool();
+    await validation;
   };
 
   const attachFromPool = async (id: number) => {
@@ -9071,29 +9115,21 @@ function App() {
       return;
     }
     await markPoolRowUsedAfterClaim(p, serial, pre.claimedRemote);
-    await loadPool();
     // Compare every pool-attached invoice still in this document against the
     // bank document fields, so adding multiple invoices one-by-one always shows
-    // the full set of comparisons together.
-    try {
-      const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
-      const attached = arr.filter(inv => poolIds.has(inv.invoice_no));
-      if (attached.length > 0) {
-        const poolRowIds = attached.map(inv => {
-          const pi = inv.attached_uuid
-            ? poolList.find((x: any) => x.uuid === inv.attached_uuid)
-            : poolList.find((x: any) => x.invoice_id === inv.invoice_no && x.seller_tax_id === (inv.seller_tax_id || ""));
-          return pi?.id;
-        }).filter((x): x is number => x != null);
-        if (poolRowIds.length > 0) {
-          const formJson = JSON.stringify(formRef.current);
-          const results = await invoke<any[]>("validate_from_pool", { ids: poolRowIds, formJson });
-          showEtaResults(results);
-        }
+    // the full set of comparisons together. Validate immediately; the pool
+    // refresh/sync continues in the background.
+    const validation = (async () => {
+      const poolRowIds = attachedPoolRowIds(arr, false);
+      if (poolRowIds.length === 0) return;
+      try {
+        await runPoolValidation(poolRowIds, JSON.stringify(formRef.current));
+      } catch (e: any) {
+        showAlert(`${t("验证失败", "Validation failed")}: ${e.message || e}`);
       }
-    } catch (e: any) {
-      showAlert(`${t("验证失败", "Validation failed")}: ${e.message || e}`);
-    }
+    })();
+    void loadPool();
+    await validation;
   };
 
   const attachBatchFromPool = async (rowIds: number[]) => {
@@ -9123,8 +9159,11 @@ function App() {
     const allowed: { p: any; claimedRemote: boolean }[] = [];
     const conflictOwners: string[] = [];
     let conflictCount = 0;
-    for (const p of fresh) {
-      const pre = await precheckPoolRowClaim(p!, serial);
+    const checks = await Promise.all(fresh.map(async p => ({
+      p,
+      pre: await precheckPoolRowClaim(p!, serial),
+    })));
+    for (const { p, pre } of checks) {
       if (!pre.ok) {
         conflictCount += 1;
         conflictOwners.push(pre.owner);
@@ -9168,28 +9207,17 @@ function App() {
     for (const a of allowed) {
       if (a.claimedRemote && a.p.uuid) await ackPendingPoolClaimLabel(a.p.uuid, serial);
     }
-    await loadPool();
-    if (allowed.length > 0) {
+    const validation = (async () => {
+      const poolRowIds = attachedPoolRowIds(arr, false);
+      if (poolRowIds.length === 0) return;
       try {
-        const poolIds = new Set(poolList.map((x: any) => x.invoice_id));
-        const attached = arr.filter(inv => poolIds.has(inv.invoice_no));
-        if (attached.length > 0) {
-          const poolRowIds = attached.map(inv => {
-            const pi = inv.attached_uuid
-              ? poolList.find((x: any) => x.uuid === inv.attached_uuid)
-              : poolList.find((x: any) => x.invoice_id === inv.invoice_no && x.seller_tax_id === (inv.seller_tax_id || ""));
-            return pi?.id;
-          }).filter((x): x is number => x != null);
-          if (poolRowIds.length > 0) {
-            const formJson = JSON.stringify(formRef.current);
-            const results = await invoke<any[]>("validate_from_pool", { ids: poolRowIds, formJson });
-            showEtaResults(results);
-          }
-        }
+        await runPoolValidation(poolRowIds, JSON.stringify(formRef.current));
       } catch (e: any) {
         showAlert(`${t("验证失败", "Validation failed")}: ${e.message || e}`);
       }
-    }
+    })();
+    void loadPool();
+    await validation;
   };
 
   // ── Pool claim release ────────────────────────────────────────────────────
@@ -9900,12 +9928,10 @@ function App() {
     }).filter((id: any): id is number => id != null);
     if (!ids.length) return;
     try {
-      const results = await invoke<any[]>("validate_from_pool", {
-        ids: Array.from(new Set(ids)),
-        formJson: JSON.stringify(cur),
+      await runPoolValidation(Array.from(new Set(ids)), JSON.stringify(cur), {
+        silent: true,
+        isActive,
       });
-      if (isActive && !isActive()) return;
-      if (results?.length) showEtaResults(results, true);
     } catch (e) {
       console.warn("auto validation failed", e);
     }
@@ -9913,6 +9939,7 @@ function App() {
 
   const showEtaResults = (results: any[], silent = false) => {
     setEtaResult(results);
+    setEtaValidating(false);
     setResultSearch("");
     setResultLimit(60);
     if (!silent) setShowEtaResult(true);
@@ -11156,19 +11183,35 @@ function App() {
         </div>
       )}
 
-      {showEtaResult && etaResult && etaResult.length > 0 && (
+      {showEtaResult && (etaValidating || (etaResult && etaResult.length > 0)) && (
         <div className="modal-overlay history-overlay eta-result-overlay" style={{position:'fixed'}} onClick={() => setShowEtaResult(false)}>
           <div className="modal history-modal eta-result-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>{t("ETA XML 验证结果", "ETA XML Validation Result")} <span className="history-count">{etaResult.length} {t("发票", "invoices")}</span></h3>
+              <h3>
+                {t("ETA XML 验证结果", "ETA XML Validation Result")}
+                <span className="history-count">
+                  {etaValidating
+                    ? t("正在验证…", "Validating…")
+                    : `${etaResult?.length ?? 0} ${t("发票", "invoices")}`}
+                </span>
+              </h3>
               <div style={{display:'flex',gap:8,alignItems:'center'}}>
-                <button className="hc-btn pri" onClick={exportValidationReport}>
+                <button className="hc-btn pri" onClick={exportValidationReport} disabled={etaValidating || !etaResult?.length}>
                   {t("导出报告", "Export Report")}
                 </button>
                 <button className="modal-close" onClick={() => setShowEtaResult(false)}>✕</button>
               </div>
             </div>
 
+            {etaValidating ? (
+              <div className="eta-validating">
+                <div className="loading-spinner" />
+                <div className="eta-validating-text">
+                  {t("正在验证已附加的发票…", "Validating attached invoices…")}
+                </div>
+              </div>
+            ) : (
+            <>
             <div className="eta-search">
               <input
                 className="field-input"
@@ -11259,6 +11302,8 @@ function App() {
                 </button>
               )}
             </div>
+            </>
+            )}
           </div>
         </div>
       )}

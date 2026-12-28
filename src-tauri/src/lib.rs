@@ -522,6 +522,8 @@ fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json
         let cancellations = history::credit_cancellations(conn)?;
         (rows, cancellations)
     };
+    let form: serde_json::Value = serde_json::from_str(&form_json)
+        .map_err(|e| format!("Invalid form JSON: {}", e))?;
     let mut pool_by_id = std::collections::HashMap::new();
     for row in rows {
         pool_by_id.insert(row.id, row);
@@ -562,7 +564,7 @@ fn validate_from_pool(state: tauri::State<'_, DbState>, ids: Vec<i64>, form_json
                 references: serde_json::from_str(&pool_inv.references_json).unwrap_or_default(),
             }
         };
-        let mut result = eta_xml::validate_eta_against_form(&invoice, &form_json)?;
+        let mut result = eta_xml::validate_eta_against_form_value(&invoice, &form)?;
         // A credit note is not a payable invoice, and an invoice fully offset by
         // a credit note must not be paid either.
         if invoice.invoice_type_code.eq_ignore_ascii_case("C") {

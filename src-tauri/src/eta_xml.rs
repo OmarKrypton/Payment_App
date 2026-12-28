@@ -690,10 +690,15 @@ pub fn parse_eta_xml(xml_content: &str) -> Result<EtaInvoice, String> {
 }
 
 pub fn validate_eta_against_form(invoice: &EtaInvoice, form_json: &str) -> Result<ValidationResult, String> {
-    let mut issues: Vec<ValidationIssue> = Vec::new();
-
     let form: serde_json::Value = serde_json::from_str(form_json)
         .map_err(|e| format!("Invalid form JSON: {}", e))?;
+    validate_eta_against_form_value(invoice, &form)
+}
+
+/// Same as `validate_eta_against_form`, but reuses an already-parsed form so
+/// validating many pool invoices does not re-parse the same JSON each time.
+pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::Value) -> Result<ValidationResult, String> {
+    let mut issues: Vec<ValidationIssue> = Vec::new();
 
     let get_str = |key: &str| -> String {
         form.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
