@@ -876,15 +876,20 @@ pub fn export_validation_report(
     // ── Sheet 1: Summary ──
     let summary = workbook.add_worksheet();
     summary.set_name("Summary").map_err(|e| e.to_string())?;
-    for (ci, w) in [(0u16, 30u16), (1, 30), (2, 10), (3, 14), (4, 14), (5, 14), (6, 14), (7, 12), (8, 12)] {
+    for (ci, w) in [
+        (0u16, 30u16), (1, 30), (2, 10), (3, 14), (4, 14), (5, 14), (6, 14),
+        (7, 26), (8, 12), (9, 12), (10, 12), (11, 14), (12, 12), (13, 20),
+    ] {
         summary.set_column_width(ci, w).map_err(|e| e.to_string())?;
     }
-    summary.merge_range(0, 0, 0, 8, "ETA Validation Report", &title_fmt)
+    summary.merge_range(0, 0, 0, 13, "ETA Validation Report", &title_fmt)
         .map_err(|e| e.to_string())?;
 
     let mut r = 2u32;
     let headers = [
-        "Invoice ID", "Seller", "Currency", "Net", "VAT", "WHT", "Total", "Status", "Issues",
+        "Invoice ID", "Seller", "Currency", "Net", "VAT", "WHT", "Total",
+        "Credit Notes", "Credit Net", "Credit VAT", "Credit WHT", "Effective Total",
+        "Status", "Issues",
     ];
     for (ci, h) in headers.iter().enumerate() {
         summary.write_with_format(r, ci as u16, *h, &section_fmt)
@@ -896,6 +901,10 @@ pub fn export_validation_report(
     let mut total_vat = 0.0;
     let mut total_wht = 0.0;
     let mut total_grand = 0.0;
+    let mut total_credit_net = 0.0;
+    let mut total_credit_vat = 0.0;
+    let mut total_credit_wht = 0.0;
+    let mut total_effective = 0.0;
     for res in results {
         let inv = &res.invoice;
         let errs = res.issues.iter().filter(|i| i.severity == "error").count();
@@ -903,6 +912,8 @@ pub fn export_validation_report(
         let status = if res.is_valid { "PASS" } else if errs == 0 { "WARN" } else { "FAIL" };
         let status_fmt = if res.is_valid { ok_fmt.clone() } else { err_fmt.clone() };
         let issue_summary = format!("{} errors, {} warnings", errs, warns);
+        let credit_ids = res.credit_note_ids.join(", ");
+        let effective_total = inv.grand_total - res.credit_net - res.credit_vat + res.credit_wht;
 
         summary.write_with_format(r, 0, &inv.invoice_id, &normal_fmt).map_err(|e| e.to_string())?;
         summary.write_with_format(r, 1, &inv.seller_name, &normal_fmt).map_err(|e| e.to_string())?;
@@ -911,13 +922,22 @@ pub fn export_validation_report(
         summary.write_with_format(r, 4, inv.total_vat, &num_fmt).map_err(|e| e.to_string())?;
         summary.write_with_format(r, 5, inv.total_wht, &num_fmt).map_err(|e| e.to_string())?;
         summary.write_with_format(r, 6, inv.grand_total, &num_fmt).map_err(|e| e.to_string())?;
-        summary.write_with_format(r, 7, status, &status_fmt).map_err(|e| e.to_string())?;
-        summary.write_with_format(r, 8, &issue_summary, &normal_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 7, &credit_ids, &normal_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 8, res.credit_net, &num_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 9, res.credit_vat, &num_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 10, res.credit_wht, &num_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 11, effective_total, &num_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 12, status, &status_fmt).map_err(|e| e.to_string())?;
+        summary.write_with_format(r, 13, &issue_summary, &normal_fmt).map_err(|e| e.to_string())?;
 
         total_net += inv.net_amount;
         total_vat += inv.total_vat;
         total_wht += inv.total_wht;
         total_grand += inv.grand_total;
+        total_credit_net += res.credit_net;
+        total_credit_vat += res.credit_vat;
+        total_credit_wht += res.credit_wht;
+        total_effective += effective_total;
         r += 1;
     }
     r += 1;
@@ -926,6 +946,10 @@ pub fn export_validation_report(
     summary.write_with_format(r, 4, total_vat, &num_fmt).map_err(|e| e.to_string())?;
     summary.write_with_format(r, 5, total_wht, &num_fmt).map_err(|e| e.to_string())?;
     summary.write_with_format(r, 6, total_grand, &num_fmt).map_err(|e| e.to_string())?;
+    summary.write_with_format(r, 8, total_credit_net, &num_fmt).map_err(|e| e.to_string())?;
+    summary.write_with_format(r, 9, total_credit_vat, &num_fmt).map_err(|e| e.to_string())?;
+    summary.write_with_format(r, 10, total_credit_wht, &num_fmt).map_err(|e| e.to_string())?;
+    summary.write_with_format(r, 11, total_effective, &num_fmt).map_err(|e| e.to_string())?;
 
     // ── Sheet 2: Issues ──
     let issues = workbook.add_worksheet();

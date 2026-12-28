@@ -67,6 +67,17 @@ pub struct ValidationResult {
     /// different sellers.
     #[serde(default)]
     pub pool_id: Option<i64>,
+    /// Credit notes applied against this invoice when it was attached. They
+    /// are not payable documents, but they explain why the effective amount
+    /// validated against the form differs from the XML invoice totals.
+    #[serde(default)]
+    pub credit_note_ids: Vec<String>,
+    #[serde(default)]
+    pub credit_net: f64,
+    #[serde(default)]
+    pub credit_vat: f64,
+    #[serde(default)]
+    pub credit_wht: f64,
 }
 
 fn parse_f64(s: &str) -> f64 {
@@ -75,6 +86,17 @@ fn parse_f64(s: &str) -> f64 {
 
 fn normalize_id(s: &str) -> String {
     s.trim().to_uppercase().chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn credit_note_ids_from_row(row: &serde_json::Value) -> Vec<String> {
+    row.get("credit_note_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect())
+        .unwrap_or_default()
 }
 
 /// ETA document type: `I` invoice, `C` credit note, `D` debit note. Unknown or
@@ -707,6 +729,10 @@ pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::
     let doc_type = get_str("doc_type");
 
     let mut matched_entry_indices: Vec<usize> = Vec::new();
+    let mut applied_credit_ids: Vec<String> = Vec::new();
+    let mut applied_credit_net = 0.0;
+    let mut applied_credit_vat = 0.0;
+    let mut applied_credit_wht = 0.0;
 
     // ── Currency alignment ──
     // ETA invoices are normalized to their sold currency above. The Bank tab
@@ -815,6 +841,14 @@ pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::
                 let credit_net = inv_num("credit_net");
                 let credit_vat = inv_num("credit_vat");
                 let credit_wht = inv_num("credit_wht");
+                applied_credit_net = credit_net;
+                applied_credit_vat = credit_vat;
+                applied_credit_wht = credit_wht;
+                for id in credit_note_ids_from_row(inv) {
+                    if !applied_credit_ids.contains(&id) {
+                        applied_credit_ids.push(id);
+                    }
+                }
                 let eff_net = it_net - credit_net;
                 let eff_vat = it_vat - credit_vat;
                 let eff_wht = it_wht - credit_wht;
@@ -974,6 +1008,16 @@ pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::
                     credit_vat_total += json_num(e, "credit_vat");
                     credit_wht_total += json_num(e, "credit_wht");
                 }
+                applied_credit_net = credit_net_total;
+                applied_credit_vat = credit_vat_total;
+                applied_credit_wht = credit_wht_total;
+                for e in &matched {
+                    for id in credit_note_ids_from_row(e) {
+                        if !applied_credit_ids.contains(&id) {
+                            applied_credit_ids.push(id);
+                        }
+                    }
+                }
                 let eff_it_net = it_net - credit_net_total;
                 let eff_it_vat = it_vat - credit_vat_total;
                 let eff_it_wht = it_wht - credit_wht_total;
@@ -1112,6 +1156,16 @@ pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::
                 let credit_net = inv_num("credit_net");
                 let credit_vat = inv_num("credit_vat");
                 let credit_wht = inv_num("credit_wht");
+                if applied_credit_ids.is_empty() {
+                    applied_credit_net = credit_net;
+                    applied_credit_vat = credit_vat;
+                    applied_credit_wht = credit_wht;
+                    for id in credit_note_ids_from_row(inv) {
+                        if !applied_credit_ids.contains(&id) {
+                            applied_credit_ids.push(id);
+                        }
+                    }
+                }
                 let eff_net = it_net - credit_net;
                 let eff_grand = it_grand - credit_net - credit_vat + credit_wht;
                 if inv_amt > 0.0 && eff_grand > 0.0 {
@@ -1140,6 +1194,10 @@ pub fn validate_eta_against_form_value(invoice: &EtaInvoice, form: &serde_json::
         is_valid,
         matched_entry_indices,
         pool_id: None,
+        credit_note_ids: applied_credit_ids,
+        credit_net: applied_credit_net,
+        credit_vat: applied_credit_vat,
+        credit_wht: applied_credit_wht,
     })
 }
 
@@ -1418,10 +1476,15 @@ mod tests {
             "doc_type": "bank",
             "invoices": [{"invoice_no": "CN-PARTIAL", "seller_tax_id": "111111111",
                 "amount": "90", "vat": "12.6", "wht": "0",
+                "credit_note_ids": ["CN-PARTIAL-1"],
                 "credit_net": "10", "credit_vat": "1.4", "credit_wht": "0"}]
         }"#;
         let res = validate_eta_against_form(&inv, form).unwrap();
         assert!(res.is_valid, "partial credit effective totals must validate: {:#?}", res.issues);
+        assert_eq!(res.credit_note_ids, vec!["CN-PARTIAL-1"]);
+        assert!((res.credit_net - 10.0).abs() < 0.001);
+        assert!((res.credit_vat - 1.4).abs() < 0.001);
+        assert!((res.credit_wht - 0.0).abs() < 0.001);
     }
 
     #[test]
@@ -1435,6 +1498,7 @@ mod tests {
             "import_entries": [
                 {"service_name": "Clearing A Inv: 0205 ADT", "amount": "900", "rate": "1",
                  "vat_rate": "14%", "wht_rate": "3%", "free_wht": false,
+                 "credit_note_ids": ["0205-CN-1"],
                  "credit_net": "100", "credit_vat": "14", "credit_wht": "3"},
                 {"service_name": "Clearing B Inv: 0205 ADT", "amount": "1600", "rate": "1",
                  "vat_rate": "14%", "wht_rate": "3%", "free_wht": false}
@@ -1457,6 +1521,10 @@ mod tests {
         let inv = parse_eta_xml(xml).unwrap();
         let res = validate_eta_against_form(&inv, form_json).unwrap();
         assert!(res.is_valid, "import partial credit effective totals must validate: {:#?}", res.issues);
+        assert_eq!(res.credit_note_ids, vec!["0205-CN-1"]);
+        assert!((res.credit_net - 100.0).abs() < 0.001);
+        assert!((res.credit_vat - 14.0).abs() < 0.001);
+        assert!((res.credit_wht - 3.0).abs() < 0.001);
     }
 
     #[test]

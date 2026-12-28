@@ -2708,10 +2708,27 @@ function App() {
     const rq = resultSearch.trim().toLowerCase();
     if (!rq) return results;
     return results.filter((r: any) => {
-      const hay = [r?.invoice?.invoice_id || "", r?.invoice?.seller_name || "", r?.invoice?.seller_tax_id || ""].join(" ").toLowerCase();
+      const creditIds = Array.isArray(r?.credit_note_ids) ? r.credit_note_ids : [];
+      const hay = [
+        r?.invoice?.invoice_id || "",
+        r?.invoice?.seller_name || "",
+        r?.invoice?.seller_tax_id || "",
+        ...creditIds,
+      ].join(" ").toLowerCase();
       return hay.includes(rq);
     });
   }, [etaResult, resultSearch]);
+  const etaCreditNoteCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of etaResult || []) {
+      if (!Array.isArray(r?.credit_note_ids)) continue;
+      for (const id of r.credit_note_ids) {
+        const key = String(id || "").trim();
+        if (key) ids.add(key);
+      }
+    }
+    return ids.size;
+  }, [etaResult]);
   const [overwriteTarget, setOverwriteTargetState] = useState<SnapshotTarget | null>(null);
   const overwriteTargetRef = useRef<SnapshotTarget | null>(null);
   const setOverwriteTarget = useCallback((target: SnapshotTarget | null) => {
@@ -11229,7 +11246,11 @@ function App() {
                 <span className="history-count">
                   {etaValidating
                     ? t("正在验证…", "Validating…")
-                    : `${etaResult?.length ?? 0} ${t("发票", "invoices")}`}
+                    : `${etaResult?.length ?? 0} ${t("发票", "invoices")}${
+                        etaCreditNoteCount > 0
+                          ? ` · ${etaCreditNoteCount} ${t("贷项通知单", "credit notes")}`
+                          : ""
+                      }`}
                 </span>
               </h3>
               <div style={{display:'flex',gap:8,alignItems:'center'}}>
@@ -11287,6 +11308,27 @@ function App() {
                 const errorCount = issues.filter((i: any) => i.severity === "error").length;
                 const warnCount = issues.filter((i: any) => i.severity === "warning").length;
                 const cardCls = r.is_valid ? "ok" : errorCount > 0 ? "bad" : "warn";
+                const creditIds: string[] = (Array.isArray(r.credit_note_ids) ? r.credit_note_ids : [])
+                  .map((id: any) => String(id || "").trim())
+                  .filter(Boolean);
+                const creditNet = Number(r.credit_net || 0);
+                const creditVat = Number(r.credit_vat || 0);
+                const creditWht = Number(r.credit_wht || 0);
+                const creditDeduction = creditNet + creditVat - creditWht;
+                const hasCredit = creditIds.length > 0 || Math.abs(creditDeduction) > 0.004;
+                const invGrand = Number(r.invoice.grand_total || 0);
+                const effectiveGrand = invGrand - creditDeduction;
+                const invCurrency = String(r.invoice.currency || "EGP").trim().toUpperCase();
+                const creditRows = (creditIds.length > 0 ? creditIds : ["—"]).map((id: string) => {
+                  const matches = (poolList as any[]).filter((p: any) =>
+                    isCreditNote(p) && String(p.invoice_id || "").trim() === id
+                  );
+                  const cn = matches.find((p: any) =>
+                    !p.seller_tax_id || !r.invoice.seller_tax_id ||
+                    String(p.seller_tax_id).trim() === String(r.invoice.seller_tax_id).trim()
+                  ) || matches[0] || null;
+                  return { id, cn };
+                });
                 return (
                 <div key={idx} className={`hc-item val-card ${cardCls}`}>
                   <span className="hc-bar" />
@@ -11312,6 +11354,43 @@ function App() {
                         <span className="hc-info">WHT <b>{r.invoice.total_wht.toFixed(2)}</b></span>
                         <span className="hc-info">{t("合计", "Total")} <b>{r.invoice.grand_total.toFixed(2)}</b></span>
                       </div>
+                      {hasCredit && (
+                        <div className="val-credits">
+                          <div className="val-credits-head">
+                            <span>{t("贷项通知单", "Credit notes")}</span>
+                            <span className="val-credit-effect">
+                              {t("减抵", "Deducted")} −{creditDeduction.toFixed(2)} {invCurrency}
+                              {" · "}
+                              {t("有效合计", "Effective total")} <b>{effectiveGrand.toFixed(2)}</b>
+                            </span>
+                          </div>
+                          {creditRows.map(({ id, cn }: any) => (
+                            <div key={id} className="val-credit-row">
+                              <div className="val-credit-main">
+                                <strong className="val-credit-id">{id}</strong>
+                                <span className="hc-pill val-credit-pill">{t("贷项通知单", "Credit note")}</span>
+                                {cn?.issue_date && (
+                                  <span className="hc-date">{String(cn.issue_date).slice(0, 10)}</span>
+                                )}
+                                {cn && (
+                                  <span className="hc-date">{cn.seller_name || cn.seller_tax_id || ""}</span>
+                                )}
+                              </div>
+                              {cn && (
+                                <div className="val-credit-amts">
+                                  <span>{t("净额", "Net")} <b>{Number(cn.net_amount || 0).toFixed(2)}</b></span>
+                                  <span>VAT <b>{Number(cn.total_vat || 0).toFixed(2)}</b></span>
+                                  <span>WHT <b>{Number(cn.total_wht || 0).toFixed(2)}</b></span>
+                                  <span>{t("合计", "Total")} <b>{Number(cn.grand_total || 0).toFixed(2)}</b></span>
+                                  {(cn.currency || invCurrency) && (
+                                    <span>{String(cn.currency || invCurrency).toUpperCase()}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {issues.length === 0 ? (
                         <div className="val-passed">✓ {t("所有检查均通过", "All checks passed")}</div>
                       ) : (
