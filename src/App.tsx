@@ -2730,8 +2730,10 @@ function App() {
   const [savingOps, setSavingOps] = useState(0);
   const [saveRevision, setSaveRevision] = useState(0);
   const saveSnapshotRef = useRef<(opts?: SaveSnapshotOptions) => Promise<boolean>>(async () => false);
+  const snapshotLoadSeqRef = useRef(0);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const draftAssignQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSaveErrorRef = useRef("");
   const closingRef = useRef(false);
   const destroyingRef = useRef(false);
@@ -3078,6 +3080,7 @@ function App() {
   useEffect(() => {
     const unlisten = listen<FormData>("import-complete", (event) => {
       const parsed = withNormalizedImportEntries(event.payload);
+      snapshotLoadSeqRef.current += 1;
       formRef.current = parsed;
       setOverwriteTarget(null);
       // A fresh OCR import is a brand-new draft; baseline it against an empty
@@ -5677,13 +5680,25 @@ function App() {
   }, [authUser]);
 
   // Assign the next free draft number for the current editing session.
+  // Serialized: two claim/restore actions starting together must not both read
+  // the same used-set and pick the same "Draft N".
   const assignDraftNo = useCallback(async (): Promise<number> => {
-    const used = await usedDraftNos();
-    let n = 1;
-    while (used.has(n)) n += 1;
-    setDraftNo(n);
-    formRef.current = { ...formRef.current, draft_no: n };
-    return n;
+    const run = async (): Promise<number> => {
+      const existing = formRef.current?.draft_no;
+      if (existing != null && Number.isFinite(existing) && existing >= 1) {
+        setDraftNo(existing);
+        return existing;
+      }
+      const used = await usedDraftNos();
+      let n = 1;
+      while (used.has(n)) n += 1;
+      setDraftNo(n);
+      formRef.current = { ...formRef.current, draft_no: n };
+      return n;
+    };
+    const task = draftAssignQueueRef.current.then(run, run);
+    draftAssignQueueRef.current = task.then(() => undefined, () => undefined);
+    return task;
   }, [usedDraftNos]);
 
   // The label used to claim pool invoices for the current document: the real
@@ -5705,6 +5720,7 @@ function App() {
   }, [draftNo, assignDraftNo]);
 
   const newSessionNow = useCallback(async () => {
+    snapshotLoadSeqRef.current += 1;
     formRef.current = { ...EMPTY_FORM };
     setComputed(EMPTY_CALC);
     setTab("bank");
@@ -6014,17 +6030,30 @@ function App() {
       }
       const newLabel = (data.doc_serial || "").trim() || target.label;
       const dupMsg = t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate");
+      let localTwinRemote: any | null = null;
       if (newLabel) {
-        if (target.remote && auth) {
-          try {
-            const remoteRows = await listSnapshotsRemote(newLabel);
-            if (remoteRows.some(r => r.label === newLabel && r.id !== target.id)) return fail(dupMsg);
-          } catch (e) { console.error("Supabase serial check failed", e); }
-        } else {
+        if (!target.remote) {
           try {
             const local = await invoke<HistoryEntry[]>("list_history", { search: newLabel });
             if (local.some(h => h.label === newLabel && h.id !== target.id)) return fail(dupMsg);
           } catch {}
+        }
+        if (auth) {
+          try {
+            if (target.remote) {
+              const remoteRows = await listSnapshotsRemote(newLabel);
+              if (remoteRows.some(r => r.label === newLabel && r.id !== target.id)) return fail(dupMsg);
+            } else {
+              const rowsNew = await listSnapshotsRemote(newLabel);
+              if (newLabel !== target.label && rowsNew.some(r => r.label === newLabel)) return fail(dupMsg);
+              if (newLabel === target.label) {
+                localTwinRemote = rowsNew.find(r => r.label === newLabel) || null;
+              } else {
+                const rowsOld = await listSnapshotsRemote(target.label);
+                localTwinRemote = rowsOld.find(r => r.label === target.label) || null;
+              }
+            }
+          } catch (e) { console.error("Supabase serial check failed", e); }
         }
       }
       // Preserve the decision chosen in the Final Decision card (e.g. an approved
@@ -6043,6 +6072,7 @@ function App() {
         if (formRef.current === data) formRef.current = savedBaseline;
       }
       const dataJson = JSON.stringify(saveData);
+      let nextTarget: SnapshotTarget = { ...target, label: newLabel };
       if (target.remote && auth) {
         try {
           await updateSnapshotRemote(target.id, newLabel, "", dataJson);
@@ -6054,15 +6084,36 @@ function App() {
       } else {
         try {
           await invoke("update_history", { id: target.id, label: newLabel, notes: "", dataJson });
-          if (!silent) showAlert(`${t("已保存", "Saved")} (${newLabel})`);
         } catch (e: any) {
           return fail(`${t("保存失败", "Save failed")}: ${e.message || e}`);
+        }
+        if (auth) {
+          // A local-only snapshot (saved while signed out/offline) must not be
+          // shadowed forever by an older cloud copy once the user signs in.
+          // Push this edit to its cloud twin, or create one if none exists.
+          try {
+            let remoteId: number;
+            if (localTwinRemote?.id != null) {
+              remoteId = Number(localTwinRemote.id);
+              await updateSnapshotRemote(remoteId, newLabel, "", dataJson);
+            } else {
+              remoteId = await saveSnapshotRemote(newLabel, "", dataJson);
+            }
+            nextTarget = { id: remoteId, label: newLabel, remote: true };
+            setSynced(true);
+            if (!silent) showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
+          } catch (e) {
+            console.error("promote local snapshot failed", e);
+            if (!silent) showAlert(`${t("快照已保存(本地)", "Snapshot saved (local)")} (${newLabel})`);
+          }
+        } else if (!silent) {
+          showAlert(`${t("已保存", "Saved")} (${newLabel})`);
         }
       }
       // Keep the snapshot as the save target, so further edits also save in place.
       // Refresh the label too: a serial edit must not be reverted by a later
       // metadata-only update (e.g. the Paid/Unpaid toggle).
-      setOverwriteTarget({ ...target, label: newLabel });
+      setOverwriteTarget(nextTarget);
       savedFormRef.current = savedBaseline;
       setDocStatus("saved");
       lastSaveErrorRef.current = "";
@@ -6080,7 +6131,7 @@ function App() {
       data = formRef.current;
       serial = data.doc_serial;
     }
-    const draftNumber = formRef.current?.draft_no ?? draftNoRef.current;
+    let draftNumber = formRef.current?.draft_no ?? draftNoRef.current;
     if (serial) {
       // Check for duplicate serial number in Supabase
       if (auth) {
@@ -6097,7 +6148,33 @@ function App() {
         if (localExists) return fail(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
       } catch {}
     }
-    const label = serial || draftLabel(draftNumber);
+    let label = serial || draftLabel(draftNumber);
+    if (!serial) {
+      // A draft label can be claimed concurrently (another device or a local
+      // action that reserved it after our scan). Never create two snapshots
+      // with the same label: allocate the next free draft number at save time.
+      let labelTaken = false;
+      try {
+        const localRows = await listLocalSnapshotSummaries(label);
+        labelTaken = localRows.some((h) => (h.label || "") === label);
+      } catch {}
+      if (!labelTaken && auth) {
+        try {
+          const remoteRows = await listSnapshotSummariesRemote(label);
+          labelTaken = remoteRows.some((r) => (r.label || "") === label);
+        } catch (e) { console.error("Supabase draft label check failed", e); }
+      }
+      if (labelTaken) {
+        const used = await usedDraftNos();
+        let n = (Number.isFinite(draftNumber) && (draftNumber as number) >= 1 ? (draftNumber as number) : 0) + 1;
+        while (used.has(n)) n += 1;
+        draftNumber = n;
+        label = draftLabel(n);
+        setDraftNo(n);
+        formRef.current = { ...formRef.current, draft_no: n };
+        data = formRef.current;
+      }
+    }
     const saveData = {
       ...data,
       draft_no: draftNumber,
@@ -6337,6 +6414,11 @@ function App() {
   }, []);
 
   const loadSnapshotNow = async (id: number, remote = false, label = "") => {
+    // Each explicit load/new-session/import supersedes any older async load.
+    // Without this token, a slower cloud/local load can finish last and
+    // overwrite the document the user actually switched to.
+    const loadSeq = ++snapshotLoadSeqRef.current;
+    const isActiveLoad = () => loadSeq === snapshotLoadSeqRef.current;
     try {
       let dataJson: string;
       if (remote) {
@@ -6345,6 +6427,7 @@ function App() {
         // over) an unrelated document, so a remote load either succeeds or is
         // reported as failed.
         if (!authUser) {
+          if (!isActiveLoad()) return;
           showAlert(t("会话已失效，无法加载云端快照", "Your session has expired; the cloud snapshot could not be loaded"));
           hideHistoryModal();
           return;
@@ -6352,6 +6435,7 @@ function App() {
         try {
           dataJson = await loadSnapshotRemote(id);
         } catch (e: any) {
+          if (!isActiveLoad()) return;
           console.error("loadSnapshotRemote failed", e);
           showAlert(`${t("加载失败", "Load failed")}: ${e?.message || e}`);
           hideHistoryModal();
@@ -6360,6 +6444,7 @@ function App() {
       } else {
         dataJson = await invoke<string>("load_history", { id });
       }
+      if (!isActiveLoad()) return;
       const parsed = withNormalizedImportEntries(JSON.parse(dataJson));
       if (!parsed.import_costs && (parsed.import_cost_1 !== undefined)) {
         parsed.import_costs = [
@@ -6401,13 +6486,18 @@ function App() {
       setResultSearch("");
       setDraftNo((parsed.doc_serial ? null : snapshotDraftNo(parsed)));
       await recalc(parsed);
-      await reconcilePillsFromPool(targetLabel);
-      await restoreClaimsFromDocument();
-      await autoValidateAttachedInvoices();
+      if (!isActiveLoad()) return;
+      await reconcilePillsFromPool(targetLabel, isActiveLoad);
+      if (!isActiveLoad()) return;
+      await restoreClaimsFromDocument(isActiveLoad);
+      if (!isActiveLoad()) return;
+      await autoValidateAttachedInvoices(isActiveLoad);
+      if (!isActiveLoad()) return;
       // Whatever the load auto-reconciled (pool claims, draft numbering) is the
       // baseline, so a freshly loaded document is never considered "unsaved".
       savedFormRef.current = formRef.current;
       await persistSession();
+      if (!isActiveLoad()) return;
       try { await invoke("save_config", { data: formRef.current }); } catch {}
     } catch (e) {
       console.error("loadSnapshot failed", e);
@@ -6442,6 +6532,18 @@ function App() {
     loadHistoryList(historySearch);
   };
 
+  // If the open document's snapshot is moved to Trash or purged, it is no
+  // longer a saved target. Detach it so later autosaves create a fresh
+  // snapshot instead of silently editing a trashed/deleted row.
+  const detachOpenSnapshotTarget = (id: number, remote: boolean) => {
+    const currentTarget = overwriteTargetRef.current;
+    if (!currentTarget) return;
+    if (Number(currentTarget.id) !== Number(id) || (currentTarget.remote === true) !== remote) return;
+    setOverwriteTarget(null);
+    setDocStatus("draft");
+    void persistSession();
+  };
+
   // Non-destructive delete: the snapshot keeps its full payload in Trash.
   const moveSnapshotToTrash = async (id: number, remote: boolean, label: string) => {
     if (remote) {
@@ -6464,6 +6566,7 @@ function App() {
         return;
       }
     }
+    detachOpenSnapshotTarget(id, remote);
     setTrashToast({ id, remote, label });
     loadHistoryList(historySearch);
     if (historyTab === "trash") void loadTrashList(historySearch);
@@ -6472,6 +6575,7 @@ function App() {
   const approveDelete = async (id: number, label: string) => {
     try {
       await approveDeleteSnapshot(id);
+      detachOpenSnapshotTarget(id, true);
       setTrashToast({ id, remote: true, label });
     } catch (e: any) {
       showAlert(`${t("批准失败", "Approval failed")}: ${e.message || e}`);
@@ -6524,6 +6628,7 @@ function App() {
         return;
       }
     }
+    detachOpenSnapshotTarget(id, remote);
     showAlert(t("快照已永久删除", "Snapshot permanently deleted"));
     void loadTrashList(historySearch);
     loadHistoryList(historySearch);
@@ -6541,11 +6646,12 @@ function App() {
   // and owned by this document (or unowned). It never changes pool status, so
   // invoices stay used across documents. It also clears an old false pill when
   // the invoice is actually owned by another saved document.
-  const reconcilePillsFromPool = async (snapshotLabel = "") => {
+  const reconcilePillsFromPool = async (snapshotLabel = "", isActive?: () => boolean) => {
     try {
       const doc = formRef.current;
       const entries = doc.import_entries ?? [];
       const list = await invoke<any[]>("list_invoice_pool_summary");
+      if (isActive && !isActive()) return;
       const used = list.filter((p: any) => p.status === 'used');
       if (used.length === 0) return;
       // A saved document's serial is its identity in the pool. Older claims may
@@ -6643,7 +6749,7 @@ function App() {
         }
         return e;
       });
-      if (changed) {
+      if (changed && (!isActive || isActive())) {
         formRef.current = { ...formRef.current, import_entries: updated };
         await recalc(formRef.current);
       }
@@ -6765,15 +6871,20 @@ function App() {
     try { await invoke("ack_pool_claim_label", { uuid, usedByLabel: label }); } catch {}
   };
 
-  const restoreClaimsFromDocument = async (): Promise<number> => {
-    const form = formRef.current;
+  const restoreClaimsFromDocument = async (isActive?: () => boolean): Promise<number> => {
     await ensureDraftNo();
+    if (isActive && !isActive()) return 0;
+    // ensureDraftNo() may assign and store a fresh draft_no on a new form
+    // object; read the form afterwards so the claim label matches it.
+    const form = formRef.current;
     const serial = ((form.doc_serial) || draftLabel(form.draft_no ?? draftNo)).trim();
     const keys = restoreKeysForDocument(form);
     if (keys.size === 0) return 0;
     let list: any[] = [];
     try { list = await invoke<any[]>("list_invoice_pool_summary"); } catch { return 0; }
+    if (isActive && !isActive()) return 0;
     const claim = await claimRestoreRows(resolveRestoreRows([...keys], list, serial), serial);
+    if (isActive && !isActive()) return 0;
     const toClaim = claim.rows;
     if (toClaim.length === 0) return 0;
     try {
@@ -6989,6 +7100,9 @@ function App() {
     // forces it (login, a local mutation, or the explicit "Sync Now" button).
     if (!force && Date.now() - poolLastSyncRef.current < POOL_SYNC_MIN_MS) return;
     poolSyncInFlight.current = true;
+    let finishSync!: () => void;
+    const syncDone = new Promise<void>((resolve) => { finishSync = resolve; });
+    poolSyncPromiseRef.current = syncDone;
     poolLastSyncRef.current = Date.now();
     const info: { ok: boolean; local: number; cloud: number; pushed: number; pulled: number; error?: string } = { ok: true, local: 0, cloud: 0, pushed: 0, pulled: 0 };
     if (!authUser) {
@@ -6996,6 +7110,8 @@ function App() {
       info.ok = false;
       setPoolSyncInfo(info);
       poolSyncInFlight.current = false;
+      if (poolSyncPromiseRef.current === syncDone) poolSyncPromiseRef.current = null;
+      finishSync();
       return;
     }
     try {
@@ -7015,7 +7131,6 @@ function App() {
       const pendingUnclaims = { ...pendingPoolUnclaimsRef.current };
       const unclaimBlocked = new Set<string>();
       if (Object.keys(pendingUnclaims).length > 0) {
-        const remaining = { ...pendingUnclaims };
         for (const [uuid, expectedOwner] of Object.entries(pendingUnclaims)) {
           try {
             const result = await releasePoolInvoiceRemote(uuid, expectedOwner);
@@ -7035,14 +7150,13 @@ function App() {
                 console.error("restore pending-unclaim owner failed", uuid, restoreErr);
               }
             }
-            delete remaining[uuid];
+            clearPendingPoolUnclaim(uuid, expectedOwner);
           } catch (e) {
             console.error("pending pool unclaim failed", uuid, e);
             unclaimBlocked.add(uuid);
             info.error = `unclaim: ${(e as any)?.message || e}`;
           }
         }
-        persistPendingPoolUnclaims(remaining);
       }
       // Incremental sync is additive: detect the delta schema once. Without
       // the migration (or before the first baseline cursor exists) the proven
@@ -7490,6 +7604,8 @@ function App() {
       info.ok = !info.error;
       setPoolSyncInfo(info);
       poolSyncInFlight.current = false;
+      if (poolSyncPromiseRef.current === syncDone) poolSyncPromiseRef.current = null;
+      finishSync();
       // A push or pull means local state changed: invalidate the cached views
       // that read it, and repaint the pool immediately when its modal is open.
       if (info.pulled > 0 || info.pushed > 0) {
@@ -7616,6 +7732,8 @@ function App() {
   // syncPoolRemote keeps these from hammering the network.
   const didInitPoolSync = useRef<string | null>(null);
   const poolSyncInFlight = useRef(false);
+  const poolSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const poolReleaseQueueRef = useRef<Promise<void>>(Promise.resolve());
   const poolLastSyncRef = useRef(0);
   const showPoolRef = useRef(false);
   // Explicit unclaims that could not reach Supabase yet. Each entry remembers
@@ -7627,6 +7745,19 @@ function App() {
   const persistPendingPoolUnclaims = (next: Record<string, string>) => {
     pendingPoolUnclaimsRef.current = next;
     try { localStorage.setItem("pool_pending_unclaims", JSON.stringify(next)); } catch {}
+  };
+  const setPendingPoolUnclaim = (uuid: string, expectedOwner: string) => {
+    if (!uuid) return;
+    if (pendingPoolUnclaimsRef.current[uuid] === expectedOwner) return;
+    persistPendingPoolUnclaims({ ...pendingPoolUnclaimsRef.current, [uuid]: expectedOwner });
+  };
+  const clearPendingPoolUnclaim = (uuid: string, expectedOwner?: string) => {
+    const current = pendingPoolUnclaimsRef.current;
+    if (!(uuid in current)) return;
+    if (expectedOwner !== undefined && current[uuid] !== expectedOwner) return;
+    const next = { ...current };
+    delete next[uuid];
+    persistPendingPoolUnclaims(next);
   };
   useEffect(() => { showPoolRef.current = showPool; }, [showPool]);
   useEffect(() => {
@@ -9067,7 +9198,12 @@ function App() {
   // document. Local SQLite, Supabase and the rendered list are updated
   // together, so the pool never keeps showing a stale "Claimed" badge.
   type PoolReleaseSummary = { released: number; conflicts: { uuid: string; owner: string }[] };
-  const releasePoolRows = async (rows: any[]): Promise<PoolReleaseSummary> => {
+  const releasePoolRows = (rows: any[]): Promise<PoolReleaseSummary> => {
+    const run = async (): Promise<PoolReleaseSummary> => {
+      const pendingSync = poolSyncPromiseRef.current;
+      if (pendingSync) {
+        try { await pendingSync; } catch {}
+      }
     const eligible = rows.filter((r) => r && r.id != null && r.status === "used");
     const summary: PoolReleaseSummary = { released: 0, conflicts: [] };
     if (eligible.length === 0) return summary;
@@ -9090,7 +9226,6 @@ function App() {
       // clear a claim another device made after this device last pulled. When
       // the cloud row now belongs to another document, restore that ownership
       // locally instead of pretending the unclaim succeeded.
-      const pending = { ...pendingPoolUnclaimsRef.current };
       if (authUser) {
         for (const r of eligible) {
           const expected = String(r.used_by_label || "").trim();
@@ -9098,12 +9233,12 @@ function App() {
           try {
             const result = await releasePoolInvoiceRemote(r.uuid, expected);
             if (result.outcome === "released" || result.outcome === "available" || result.outcome === "missing") {
-              delete pending[r.uuid];
+              clearPendingPoolUnclaim(r.uuid, expected);
               summary.released += 1;
             } else {
               // other_owner: the cloud row is still claimed, by a newer document.
               const owner = String(result.owner || "").trim();
-              delete pending[r.uuid];
+              clearPendingPoolUnclaim(r.uuid, expected);
               summary.conflicts.push({ uuid: r.uuid, owner });
               try {
                 await invoke("mark_pool_invoice_used", { id: r.id, snapshotId: 0, snapshotLabel: owner });
@@ -9114,7 +9249,7 @@ function App() {
             }
           } catch (e) {
             console.error("releasePoolInvoiceRemote failed", r.uuid, e);
-            pending[r.uuid] = expected;
+            setPendingPoolUnclaim(r.uuid, expected);
             // The local intent is kept and retried after reconnecting.
             summary.released += 1;
           }
@@ -9123,11 +9258,10 @@ function App() {
         // Remember the unclaim so it can be sent after the next sign-in.
         for (const r of eligible) {
           const expected = String(r.used_by_label || "").trim();
-          if (r.uuid) pending[r.uuid] = expected;
+          if (r.uuid) setPendingPoolUnclaim(r.uuid, expected);
           summary.released += 1;
         }
       }
-      persistPendingPoolUnclaims(pending);
       // Re-read the authoritative local state (also refreshes any other row that
       // changed in the meantime) and mark the pool view fresh again.
       try {
@@ -9139,6 +9273,12 @@ function App() {
     } finally {
       poolSyncInFlight.current = false;
     }
+    };
+    // Serialize releases: two rapid unclaims must not interleave their
+    // optimistic updates and pending-unclaim bookkeeping.
+    const task = poolReleaseQueueRef.current.then(run, run);
+    poolReleaseQueueRef.current = task.then(() => undefined, () => undefined);
+    return task;
   };
 
   // Resolve the pool rows a saved document references. Claims that now belong
@@ -9232,8 +9372,9 @@ function App() {
       await recalc(visible);
       queueFlush();
     }
-    if (!overwriteTarget) return;
-    if (overwriteTarget.remote && !authUser) {
+    const target = overwriteTargetRef.current;
+    if (!target) return;
+    if (target.remote && !authUserRef.current) {
       showAlert(t(
         "会话已失效，无法更新云端快照。请重新登录后再试。",
         "Your session has expired, so the cloud snapshot cannot be updated. Please sign in again."
@@ -9241,17 +9382,17 @@ function App() {
       return;
     }
     try {
-      const raw = overwriteTarget.remote
-        ? await loadSnapshotRemote(overwriteTarget.id)
-        : await invoke<string>("load_history", { id: overwriteTarget.id });
+      const raw = target.remote
+        ? await loadSnapshotRemote(target.id)
+        : await invoke<string>("load_history", { id: target.id });
       const base = raw ? JSON.parse(raw) : {};
       const patched = documentWithoutPoolRows(base, targets);
       if (patched === base) return;
       const dataJson = JSON.stringify(patched);
-      if (overwriteTarget.remote) {
-        await updateSnapshotRemote(overwriteTarget.id, overwriteTarget.label, "", dataJson);
+      if (target.remote) {
+        await updateSnapshotRemote(target.id, target.label, "", dataJson);
       } else {
-        await invoke("update_history_data", { id: overwriteTarget.id, dataJson });
+        await invoke("update_history_data", { id: target.id, dataJson });
       }
       setSynced(true);
       loadHistoryList(historySearch);
@@ -9737,7 +9878,7 @@ function App() {
     }
   };
 
-  const autoValidateAttachedInvoices = async () => {
+  const autoValidateAttachedInvoices = async (isActive?: () => boolean) => {
     const cur = formRef.current;
     const entries = cur.doc_type === "import" ? cur.import_entries ?? [] : cur.invoices ?? [];
     const attached = entries.filter((e: any) => e?.attached_invoice);
@@ -9745,6 +9886,7 @@ function App() {
     let poolRows: any[] = [];
     try {
       poolRows = await invoke<any[]>("list_invoice_pool_summary");
+      if (isActive && !isActive()) return;
     } catch (e) {
       console.warn("auto validation skipped: pool summary unavailable", e);
       return;
@@ -9762,6 +9904,7 @@ function App() {
         ids: Array.from(new Set(ids)),
         formJson: JSON.stringify(cur),
       });
+      if (isActive && !isActive()) return;
       if (results?.length) showEtaResults(results, true);
     } catch (e) {
       console.warn("auto validation failed", e);

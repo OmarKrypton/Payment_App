@@ -234,9 +234,13 @@ export async function purgeSnapshotRemote(id: number): Promise<void> {
 export async function updateSnapshotRemote(id: number, label: string, notes: string, dataJson: string): Promise<void> {
   const session = await getSession();
   if (!session) throw new Error("Not authenticated");
+  const payload: Record<string, any> = { label, data_json: dataJson };
+  // Callers that do not have the existing notes pass an empty string while
+  // performing ordinary document edits; never let that wipe stored notes.
+  if (notes) payload.notes = notes;
   const { count, error } = await supabase
     .from("snapshots")
-    .update({ label, notes, data_json: dataJson }, { count: "exact" })
+    .update(payload, { count: "exact" })
     .eq("id", id);
   if (error) throw error;
   if (count === 0) throw new Error("Update had no effect — row may not exist or RLS blocked it");
@@ -677,12 +681,10 @@ export async function upsertPoolInvoicesRemote(
         error = retry.error;
       }
       if (!error) {
-        // Re-uploading a locally imported invoice revives a cloud tombstone for
-        // that uuid in one batched update instead of one request per invoice.
-        const uuids = payload.map((r) => r.uuid).filter(Boolean);
-        if (uuids.length > 0) {
-          try { await clearPoolDeletedByUuidsRemote(uuids); } catch { /* best effort */ }
-        }
+        // Never clear a cloud delete tombstone here: this path is also used by
+        // the queued outbox, and a stale local edit must not revive an invoice
+        // an admin already deleted. Uploads omit the delete/claim columns, so
+        // an existing tombstone remains intact.
         return;
       }
       lastError = error;
@@ -718,8 +720,9 @@ export async function upsertPoolInvoicesRemote(
 }
 
 /**
- * Clear the admin-deleted tombstone for many uuids in a single request.
- * Used by batched imports/sync; individual admin actions still clear by row.
+ * Explicitly clear admin-deleted tombstones for many uuids in one request.
+ * Only a deliberate revive/re-import action may call this; ordinary queued
+ * uploads and sync must leave tombstones intact.
  */
 export async function clearPoolDeletedByUuidsRemote(uuids: string[]): Promise<void> {
   const session = await getSession();

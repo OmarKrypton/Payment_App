@@ -516,7 +516,7 @@ pub fn update_snapshot(conn: &Connection, id: i64, label: &str, notes: &str, dat
     // device keeps its original date.
     let summary = snapshot_summary(data_json).to_string();
     let n = conn.execute(
-        "UPDATE snapshots SET label = ?1, notes = ?2, data = ?3, summary = ?4, summary_version = 1 WHERE id = ?5",
+        "UPDATE snapshots SET label = ?1, notes = CASE WHEN ?2 = '' THEN notes ELSE ?2 END, data = ?3, summary = ?4, summary_version = 1 WHERE id = ?5",
         params![label, notes, data_json, summary, id],
     )
     .map_err(|e| e.to_string())?;
@@ -2889,17 +2889,18 @@ mod pool_supersede_tests {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         conn.execute(
-            "INSERT INTO snapshots (label, notes, created_at, data) VALUES ('DOC-1', '', '2026-01-02 03:04:05', '{\"v\":1}')",
+            "INSERT INTO snapshots (label, notes, created_at, data) VALUES ('DOC-1', 'keep me', '2026-01-02 03:04:05', '{\"v\":1}')",
             [],
         ).unwrap();
         let id: i64 = conn.query_row("SELECT id FROM snapshots WHERE label='DOC-1'", [], |r| r.get(0)).unwrap();
         update_snapshot(&conn, id, "DOC-1-EDIT", "", "{\"v\":2}").unwrap();
-        let (label, created, data): (String, String, String) = conn.query_row(
-            "SELECT label, created_at, data FROM snapshots WHERE id = ?1",
+        let (label, notes, created, data): (String, String, String, String) = conn.query_row(
+            "SELECT label, notes, created_at, data FROM snapshots WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).unwrap();
         assert_eq!(label, "DOC-1-EDIT");
+        assert_eq!(notes, "keep me", "an ordinary save without notes must not wipe existing notes");
         assert_eq!(created, "2026-01-02 03:04:05", "a full edit must not change the creation date");
         assert!(data.contains("\"v\":2"));
     }
