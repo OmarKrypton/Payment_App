@@ -8570,11 +8570,13 @@ function App() {
     return String(Number(rate.toFixed(4)));
   };
 
-  // Credit notes that partially reduce an invoice (referenced single-target
-  // credit notes and manually assigned no-reference credit notes). Full
-  // credits are already marked cancelled by the Rust pool logic and blocked
-  // from attaching; this only carries the partial deduction onto the row.
-  const creditOffsetForInvoice = (inv: any) => {
+  // Credit notes that reduce an invoice. Full credits are already marked
+  // cancelled by the Rust pool logic and blocked from attaching. When
+  // `includeReferenced` is false (attach time), only manually assigned
+  // reference-less credit notes carry a partial deduction: a referenced
+  // credit note that is smaller than its invoice must not silently replace
+  // the invoice's own service amount (the ETA invoice net remains payable).
+  const creditOffsetForInvoice = (inv: any, includeReferenced = true) => {
     const invUuid = String(inv?.uuid || inv?.attached_uuid || "").trim().toUpperCase();
     const invSeller = String(inv?.seller_tax_id || "").trim();
     const invCurrency = String(inv?.currency || "EGP").trim().toUpperCase();
@@ -8593,7 +8595,7 @@ function App() {
       const nonEmpty = refs.map((r: any) => String(r || "").trim()).filter(Boolean);
       let applies = false;
       if (nonEmpty.length === 1) {
-        applies = nonEmpty[0].toUpperCase() === invUuid;
+        applies = includeReferenced && nonEmpty[0].toUpperCase() === invUuid;
       } else if (nonEmpty.length === 0) {
         const target = String(cn.credit_target_uuid || "").trim().toUpperCase();
         if (target && target === invUuid) {
@@ -8612,7 +8614,7 @@ function App() {
   };
 
   const creditMetaForPool = (p: any) => {
-    const offset = creditOffsetForInvoice(p);
+    const offset = creditOffsetForInvoice(p, false);
     if (offset.ids.length === 0) return {};
     return {
       credit_note_ids: offset.ids,
@@ -8636,7 +8638,13 @@ function App() {
       !isCreditNote(x) && String(x.uuid || "").trim().toUpperCase() === targetUuid);
     if (!target) return null;
     const offset = creditOffsetForInvoice(target);
-    return { target, offset, full: offset.total + 0.02 >= Number(target.grand_total || 0) };
+    const attachOffset = creditOffsetForInvoice(target, false);
+    return {
+      target,
+      offset,
+      attachOffset,
+      full: offset.total + 0.02 >= Number(target.grand_total || 0),
+    };
   };
 
   const fetchPoolVatBuckets = async (rows: any[]): Promise<Map<string, any[]>> => {
@@ -8660,7 +8668,7 @@ function App() {
 
   const poolToImportEntries = (p: any, vatBuckets?: any[]) => {
     const net = Number(p.net_amount ?? 0);
-    const offset = creditOffsetForInvoice(p);
+    const offset = creditOffsetForInvoice(p, false);
     const effNet = Math.max(0, Math.round((net - offset.net) * 100) / 100);
     const whtPct = net > 0 ? Math.round(((p.total_wht ?? 0) / net) * 100) : 0;
     const creditNet = Math.min(offset.net, net);
@@ -8711,7 +8719,7 @@ function App() {
   };
 
   const poolToBankInvoice = (p: any) => {
-    const offset = creditOffsetForInvoice(p);
+    const offset = creditOffsetForInvoice(p, false);
     const net = Number(p.net_amount ?? 0);
     const vat = Number(p.total_vat ?? 0);
     const wht = Number(p.total_wht ?? 0);
@@ -11639,7 +11647,9 @@ function App() {
                                   {cnTargetInfo
                                     ? cnTargetInfo.full
                                       ? `↳ ${t("抵销", "Cancels")}: ${cnTargetInfo.target.invoice_id}`
-                                      : `↳ ${t("减抵", "Reduces")}: ${cnTargetInfo.target.invoice_id} (${cnTargetInfo.offset.total.toFixed(2)} / ${Number(cnTargetInfo.target.grand_total || 0).toFixed(2)})`
+                                      : cnTargetInfo.attachOffset.ids.length > 0
+                                        ? `↳ ${t("减抵", "Reduces")}: ${cnTargetInfo.target.invoice_id} (${cnTargetInfo.attachOffset.total.toFixed(2)} / ${Number(cnTargetInfo.target.grand_total || 0).toFixed(2)})`
+                                        : `↳ ${t("关联", "Linked")}: ${cnTargetInfo.target.invoice_id} (${t("部分贷项", "partial credit")})`
                                     : cnRefIds.length > 0
                                       ? `↳ ${t("抵销", "Cancels")}: ${cnRefIds.join(", ")}`
                                       : manualMatchedIds.length > 0
