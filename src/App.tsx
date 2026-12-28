@@ -5084,6 +5084,14 @@ function App() {
                       {e.attached_invoice && (
                         <span className="attached-pill" title={`${t("已附加发票", "Attached invoice")}: ${e.attached_invoice}`}>✓ {e.attached_invoice}</span>
                       )}
+                      {e.credit_note_ids?.length ? (
+                        <span
+                          className="attached-pill credit"
+                          title={`${t("贷项通知单部分减抵", "Partially reduced by credit notes")}: ${e.credit_note_ids.join(", ")}`}
+                        >
+                          {t("贷项减抵", "Credit")} −{fmtShort(Number(e.credit_net || 0) + Number(e.credit_vat || 0) - Number(e.credit_wht || 0))}
+                        </span>
+                      ) : null}
                       <FastInput className="prov-input l" value={e.service_name} onChange={v => updImportEntry(i, "service_name", v)}
                         onBlur={v => {
                           // If the user still typed a legacy code at the start/end of
@@ -8570,13 +8578,11 @@ function App() {
     return String(Number(rate.toFixed(4)));
   };
 
-  // Credit notes that reduce an invoice. Full credits are already marked
-  // cancelled by the Rust pool logic and blocked from attaching. When
-  // `includeReferenced` is false (attach time), only manually assigned
-  // reference-less credit notes carry a partial deduction: a referenced
-  // credit note that is smaller than its invoice must not silently replace
-  // the invoice's own service amount (the ETA invoice net remains payable).
-  const creditOffsetForInvoice = (inv: any, includeReferenced = true) => {
+  // Credit notes that partially reduce an invoice (referenced single-target
+  // credit notes and manually assigned no-reference credit notes). Full
+  // credits are already marked cancelled by the Rust pool logic and blocked
+  // from attaching; this only carries the partial deduction onto the row.
+  const creditOffsetForInvoice = (inv: any) => {
     const invUuid = String(inv?.uuid || inv?.attached_uuid || "").trim().toUpperCase();
     const invSeller = String(inv?.seller_tax_id || "").trim();
     const invCurrency = String(inv?.currency || "EGP").trim().toUpperCase();
@@ -8595,7 +8601,7 @@ function App() {
       const nonEmpty = refs.map((r: any) => String(r || "").trim()).filter(Boolean);
       let applies = false;
       if (nonEmpty.length === 1) {
-        applies = includeReferenced && nonEmpty[0].toUpperCase() === invUuid;
+        applies = nonEmpty[0].toUpperCase() === invUuid;
       } else if (nonEmpty.length === 0) {
         const target = String(cn.credit_target_uuid || "").trim().toUpperCase();
         if (target && target === invUuid) {
@@ -8614,7 +8620,7 @@ function App() {
   };
 
   const creditMetaForPool = (p: any) => {
-    const offset = creditOffsetForInvoice(p, false);
+    const offset = creditOffsetForInvoice(p);
     if (offset.ids.length === 0) return {};
     return {
       credit_note_ids: offset.ids,
@@ -8638,13 +8644,32 @@ function App() {
       !isCreditNote(x) && String(x.uuid || "").trim().toUpperCase() === targetUuid);
     if (!target) return null;
     const offset = creditOffsetForInvoice(target);
-    const attachOffset = creditOffsetForInvoice(target, false);
-    return {
-      target,
-      offset,
-      attachOffset,
-      full: offset.total + 0.02 >= Number(target.grand_total || 0),
-    };
+    return { target, offset, full: offset.total + 0.02 >= Number(target.grand_total || 0) };
+  };
+
+  // Partial credit notes reduce the amount that gets attached. Confirm that
+  // deduction explicitly so an invoice is never silently claimed at a lower
+  // amount than its pool card shows.
+  const confirmCreditReductions = (rows: any[]): boolean => {
+    const affected: string[] = [];
+    for (const p of rows) {
+      if (!p) continue;
+      const offset = creditOffsetForInvoice(p);
+      if (offset.ids.length === 0) continue;
+      const net = Number(p.net_amount ?? 0);
+      const effNet = Math.max(0, Math.round((net - Math.min(offset.net, net)) * 100) / 100);
+      if (effNet >= net - 0.004) continue;
+      const currency = String(p.currency || "EGP").trim().toUpperCase();
+      affected.push(
+        `${p.invoice_id}: ${t("贷项通知单", "credit note")} ${offset.ids.join(", ")} — ${net.toFixed(2)} → ${effNet.toFixed(2)} ${currency}`
+      );
+    }
+    if (affected.length === 0) return true;
+    return window.confirm(
+      `${t("以下发票将由贷项通知单减抵：", "These invoices will be reduced by credit notes:")}\n\n` +
+      affected.join("\n") +
+      `\n\n${t("是否继续附加？", "Continue attaching?")}`
+    );
   };
 
   const fetchPoolVatBuckets = async (rows: any[]): Promise<Map<string, any[]>> => {
@@ -8668,7 +8693,7 @@ function App() {
 
   const poolToImportEntries = (p: any, vatBuckets?: any[]) => {
     const net = Number(p.net_amount ?? 0);
-    const offset = creditOffsetForInvoice(p, false);
+    const offset = creditOffsetForInvoice(p);
     const effNet = Math.max(0, Math.round((net - offset.net) * 100) / 100);
     const whtPct = net > 0 ? Math.round(((p.total_wht ?? 0) / net) * 100) : 0;
     const creditNet = Math.min(offset.net, net);
@@ -8719,7 +8744,7 @@ function App() {
   };
 
   const poolToBankInvoice = (p: any) => {
-    const offset = creditOffsetForInvoice(p, false);
+    const offset = creditOffsetForInvoice(p);
     const net = Number(p.net_amount ?? 0);
     const vat = Number(p.total_vat ?? 0);
     const wht = Number(p.total_wht ?? 0);
@@ -8932,6 +8957,7 @@ function App() {
         return;
       }
     }
+    if (!confirmCreditReductions([p])) return;
     // Confirm ownership BEFORE changing the open document. If another document
     // already owns this cloud row, leave the form untouched, explain why, and
     // refresh the pool so the stale local "available" row disappears.
@@ -9008,6 +9034,7 @@ function App() {
       if (alreadyInDoc.length > 0) showAlert(t("选中的发票已在此文档中", "Selected invoices are already in this document"));
       return;
     }
+    if (!confirmCreditReductions(candidateList.map(c => c.p))) return;
     const allowed: { p: any; idx: number; claimedRemote: boolean }[] = [];
     const conflictOwners: string[] = [];
     let conflictCount = 0;
@@ -9096,6 +9123,7 @@ function App() {
       showAlert(t("该发票已在此文档中", "This invoice is already in this document"));
       return;
     }
+    if (!confirmCreditReductions([p])) return;
     await ensureDraftNo();
     const serial = currentClaimLabel();
     const pre = await precheckPoolRowClaim(p, serial);
@@ -9162,6 +9190,7 @@ function App() {
       }
       return;
     }
+    if (!confirmCreditReductions(fresh)) return;
     await ensureDraftNo();
     const serial = currentClaimLabel();
     const allowed: { p: any; claimedRemote: boolean }[] = [];
@@ -11647,9 +11676,7 @@ function App() {
                                   {cnTargetInfo
                                     ? cnTargetInfo.full
                                       ? `↳ ${t("抵销", "Cancels")}: ${cnTargetInfo.target.invoice_id}`
-                                      : cnTargetInfo.attachOffset.ids.length > 0
-                                        ? `↳ ${t("减抵", "Reduces")}: ${cnTargetInfo.target.invoice_id} (${cnTargetInfo.attachOffset.total.toFixed(2)} / ${Number(cnTargetInfo.target.grand_total || 0).toFixed(2)})`
-                                        : `↳ ${t("关联", "Linked")}: ${cnTargetInfo.target.invoice_id} (${t("部分贷项", "partial credit")})`
+                                      : `↳ ${t("减抵", "Reduces")}: ${cnTargetInfo.target.invoice_id} (${cnTargetInfo.offset.total.toFixed(2)} / ${Number(cnTargetInfo.target.grand_total || 0).toFixed(2)})`
                                     : cnRefIds.length > 0
                                       ? `↳ ${t("抵销", "Cancels")}: ${cnRefIds.join(", ")}`
                                       : manualMatchedIds.length > 0
