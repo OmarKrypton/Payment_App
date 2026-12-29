@@ -75,6 +75,7 @@ body {
   flex-direction: column;
   user-select: none;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   transition: width 0.18s ease, min-width 0.18s ease;
   /* Dark surface: keep the shared scrollbar geometry with a light thumb. */
@@ -4294,7 +4295,18 @@ mark.de-hl {
 .sb-act:hover { background:rgba(255,255,255,.07); color:#fff; }
 
 /* collapsed rail */
-.sb-rail { width:64px; min-width:64px; height:100%; display:flex; flex-direction:column; align-items:center; padding:12px 0; gap:8px; }
+.sb-rail { width:100%; min-width:0; height:100%; display:flex; flex-direction:column; align-items:center; padding:12px 0; gap:8px; overflow:hidden; }
+.rail-logo-mark, .sb-rail > .rail-btn { flex:none; }
+/* Nav items scroll in the middle; the bottom actions and save controls stay
+   pinned and visible even on short windows. */
+.rail-scroll {
+  flex:1; min-height:0; width:100%; overflow-y:auto; overflow-x:hidden;
+  display:flex; flex-direction:column; align-items:center; gap:8px;
+  padding:1px 0 4px;
+  --scroll-thumb: rgba(255,255,255,0.18);
+  --scroll-thumb-hover: rgba(255,255,255,0.34);
+  scrollbar-width: thin;
+}
 .rail-logo-mark { width:31px; height:31px; border-radius:9px; }
 .rail-btn {
   width:37px; height:37px; border:1px solid transparent; border-radius:10px; background:transparent;
@@ -4305,7 +4317,10 @@ mark.de-hl {
 .rail-btn.search { background:rgba(255,255,255,.05); border-color:rgba(255,255,255,.075); color:#cbd5e1; }
 .rail-div { width:26px; height:1px; background:rgba(255,255,255,.075); margin:2px 0; flex:none; }
 .rail-badge { position:absolute; top:3px; right:2px; min-width:13px; height:13px; padding:0 3px; display:grid; place-items:center; border-radius:99px; background:#6366f1; color:#fff; font:700 7.5px ui-monospace,monospace; box-shadow:0 0 0 2px #16233a; }
-.rail-foot { margin-top:auto; display:flex; flex-direction:column; align-items:center; gap:9px; padding-bottom:4px; }
+.rail-foot { margin-top:auto; flex:none; display:flex; flex-direction:column; align-items:center; gap:8px; padding-bottom:4px; }
+.rail-actions { display:grid; grid-template-columns:repeat(2, 28px); gap:4px; }
+.rail-act { width:28px; height:28px; border-radius:8px; border-color:rgba(255,255,255,.065); background:rgba(255,255,255,.035); }
+.rail-act:hover { background:rgba(255,255,255,.07); color:#fff; }
 .rail-avatar { width:29px; height:29px; border-radius:50%; border:0; display:grid; place-items:center; font-size:10px; font-weight:700; color:#fff; background:linear-gradient(135deg,#6366f1,#38bdf8); cursor:pointer; }
 .rail-save { width:36px; height:36px; border:0; border-radius:10px; background:linear-gradient(135deg,#6366f1,#4f46e5); color:#fff; display:grid; place-items:center; box-shadow:0 6px 16px rgba(79,70,229,.3); cursor:pointer; }
 .rail-save:hover { filter:brightness(1.08); }

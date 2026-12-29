@@ -6448,6 +6448,10 @@ function App() {
     // overwrite the document the user actually switched to.
     const loadSeq = ++snapshotLoadSeqRef.current;
     const isActiveLoad = () => loadSeq === snapshotLoadSeqRef.current;
+    // Close the History browser immediately when a document is chosen; the
+    // background pool reconciliation and ETA validation can take a few seconds
+    // and must not keep the browser visibly open over the loaded document.
+    hideHistoryModal();
     try {
       let dataJson: string;
       if (remote) {
@@ -10619,29 +10623,46 @@ function App() {
             <button className="rail-btn search" data-tip={t("快速搜索 (/)", "Quick search (/)")} aria-label={t("快速搜索", "Quick search")} onClick={openQuickSearch}>
               <IconSearch size={16} />
             </button>
-            <span className="rail-div" />
-            <button className={`rail-btn${tab === "bank" ? " on" : ""}`} data-tip={t("银行", "Bank")} aria-label={t("银行", "Bank")} onClick={() => switchDocType("bank")}>
-              <IconBank size={16} />
-            </button>
-            <button className={`rail-btn${tab === "import" ? " on" : ""}`} data-tip={t("进口", "Import")} aria-label={t("进口", "Import")} onClick={() => switchDocType("import")}>
-              <IconTruck size={16} />
-            </button>
-            <button className={`rail-btn${tab === "entries" ? " on" : ""}`} data-tip={t("日报分录", "Daily Entries")} aria-label={t("日报分录", "Daily Entries")} onClick={() => setTab("entries")}>
-              <IconList size={16} />
-              {deStats.total > 0 && <span className="rail-badge">{deStats.total > 99 ? "99+" : deStats.total}</span>}
-            </button>
-            <button className={`rail-btn${tab === "suppliers" ? " on" : ""}`} data-tip={t("供应商", "Suppliers")} aria-label={t("供应商", "Suppliers")} onClick={() => setTab("suppliers")}>
-              <IconBuilding size={16} />
-              {supplierData.length > 0 && <span className="rail-badge">{supplierData.length > 99 ? "99+" : supplierData.length}</span>}
-            </button>
-            <button className="rail-btn" data-tip={t("发票池", "Invoice Pool")} aria-label={t("发票池", "Invoice Pool")} onClick={openPool}>
-              <IconLayers size={16} />
-              {availablePoolCount > 0 && <span className="rail-badge">{availablePoolCount > 99 ? "99+" : availablePoolCount}</span>}
-            </button>
-            <button className="rail-btn" data-tip={t("打开 ETA 门户", "Open ETA portal")} aria-label={t("打开 ETA 门户", "Open ETA portal")} onClick={() => openUrl("https://invoicing.eta.gov.eg").catch(err => showAlert(`${t("无法打开浏览器", "Failed to open browser")}: ${err}`))}>
-              <IconGlobe size={16} />
-            </button>
+            <div className="rail-scroll">
+              <span className="rail-div" />
+              <button className={`rail-btn${tab === "bank" ? " on" : ""}`} data-tip={t("银行", "Bank")} aria-label={t("银行", "Bank")} onClick={() => switchDocType("bank")}>
+                <IconBank size={16} />
+              </button>
+              <button className={`rail-btn${tab === "import" ? " on" : ""}`} data-tip={t("进口", "Import")} aria-label={t("进口", "Import")} onClick={() => switchDocType("import")}>
+                <IconTruck size={16} />
+              </button>
+              <button className={`rail-btn${tab === "entries" ? " on" : ""}`} data-tip={t("日报分录", "Daily Entries")} aria-label={t("日报分录", "Daily Entries")} onClick={() => setTab("entries")}>
+                <IconList size={16} />
+                {deStats.total > 0 && <span className="rail-badge">{deStats.total > 99 ? "99+" : deStats.total}</span>}
+              </button>
+              <button className={`rail-btn${tab === "suppliers" ? " on" : ""}`} data-tip={t("供应商", "Suppliers")} aria-label={t("供应商", "Suppliers")} onClick={() => setTab("suppliers")}>
+                <IconBuilding size={16} />
+                {supplierData.length > 0 && <span className="rail-badge">{supplierData.length > 99 ? "99+" : supplierData.length}</span>}
+              </button>
+              <button className="rail-btn" data-tip={t("发票池", "Invoice Pool")} aria-label={t("发票池", "Invoice Pool")} onClick={openPool}>
+                <IconLayers size={16} />
+                {availablePoolCount > 0 && <span className="rail-badge">{availablePoolCount > 99 ? "99+" : availablePoolCount}</span>}
+              </button>
+              <button className="rail-btn" data-tip={t("打开 ETA 门户", "Open ETA portal")} aria-label={t("打开 ETA 门户", "Open ETA portal")} onClick={() => openUrl("https://invoicing.eta.gov.eg").catch(err => showAlert(`${t("无法打开浏览器", "Failed to open browser")}: ${err}`))}>
+                <IconGlobe size={16} />
+              </button>
+            </div>
             <div className="rail-foot">
+              <div className="rail-actions">
+                <button className="rail-btn rail-act" type="button" data-tip={t("新会话", "New Session")} aria-label={t("新会话", "New Session")} onClick={newSession}>
+                  <IconPlus size={15} />
+                </button>
+                <button className="rail-btn rail-act" type="button" data-tip={t("历史记录", "History")} aria-label={t("历史记录", "History")} onClick={showHistoryModal}>
+                  <IconHistory size={15} />
+                </button>
+                <button className="rail-btn rail-act" type="button" data-tip={t("上传PDF (OCR)", "Upload PDF (OCR)")} aria-label={t("上传PDF (OCR)", "Upload PDF (OCR)")} onClick={importPdf}>
+                  <IconScan size={15} />
+                </button>
+                <button className="rail-btn rail-act" type="button" data-tip={t("导出结算报告", "Export Settlement Report")} aria-label={t("导出结算报告", "Export Settlement Report")} onClick={exportExcel}>
+                  <IconDownload size={15} />
+                </button>
+              </div>
+              <span className="rail-div" />
               <button className="rail-avatar" data-tip={authUser || t("登录以同步", "Sign in to sync")} onClick={() => { setSettingsSection("account"); setTab("settings"); }}>
                 {authUser ? authUser.charAt(0).toUpperCase() : "?"}
               </button>
