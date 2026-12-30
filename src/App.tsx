@@ -3100,6 +3100,10 @@ function App() {
     const unlisten = listen<FormData>("import-complete", (event) => {
       const parsed = withNormalizedImportEntries(event.payload);
       snapshotLoadSeqRef.current += 1;
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
       formRef.current = parsed;
       setOverwriteTarget(null);
       // A fresh OCR import is a brand-new draft; baseline it against an empty
@@ -5748,6 +5752,10 @@ function App() {
 
   const newSessionNow = useCallback(async () => {
     snapshotLoadSeqRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
     formRef.current = { ...EMPTY_FORM };
     setComputed(EMPTY_CALC);
     setTab("bank");
@@ -5992,22 +6000,45 @@ function App() {
     else void loadHistoryList(historySearch);
   };
 
-  // Debounced duplicate serial check
+  // Debounced duplicate serial check. Exclude the snapshot currently being
+  // edited (its own label always matches its serial) and include cloud
+  // snapshots so a remote-only document still warns before auto-save.
   const serialCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const serial = data.doc_serial;
+    const serial = (data.doc_serial || "").trim();
     if (!serial) { setIsSerialDuplicate(false); return; }
+    let cancelled = false;
     if (serialCheckTimer.current) clearTimeout(serialCheckTimer.current);
     serialCheckTimer.current = setTimeout(async () => {
+      const target = overwriteTargetRef.current;
+      const isOther = (row: any, remote: boolean) =>
+        String(row?.label || "") === serial &&
+        !(target && target.remote === remote && Number(target.id) === Number(row?.id));
+      let exists = false;
       try {
-        const exists = await invoke<boolean>("check_serial_exists", { serial });
-        setIsSerialDuplicate(exists);
-      } catch { setIsSerialDuplicate(false); }
+        const localRows = await listLocalSnapshotSummaries(serial);
+        exists = localRows.some((h) => isOther(h, false));
+      } catch {}
+      if (!exists && authUserRef.current) {
+        try {
+          const remoteRows = await listSnapshotSummariesRemote(serial);
+          exists = remoteRows.some((r) => isOther(r, true));
+        } catch {}
+      }
+      if (!cancelled) setIsSerialDuplicate(exists);
     }, 500);
-    return () => { if (serialCheckTimer.current) clearTimeout(serialCheckTimer.current); };
-  }, [data.doc_serial]);
+    return () => {
+      cancelled = true;
+      if (serialCheckTimer.current) clearTimeout(serialCheckTimer.current);
+    };
+  }, [data.doc_serial, overwriteTarget, authUser, saveRevision]);
 
-  const saveSnapshotImpl = async (opts?: SaveSnapshotOptions): Promise<boolean> => {
+  const saveSnapshotImpl = async (opts: SaveSnapshotOptions | undefined, sessionSeq: number): Promise<boolean> => {
+    // A save belongs to the document session that requested it. Loading,
+    // creating or importing another document advances snapshotLoadSeqRef, so
+    // an in-flight save from the old document must not adopt its snapshot as
+    // the new document's save target (or persist the old baseline into it).
+    const isActiveSave = () => snapshotLoadSeqRef.current === sessionSeq;
     const silent = !!opts?.silent;
     const fail = (message: string): false => {
       lastSaveErrorRef.current = message;
@@ -6085,6 +6116,7 @@ function App() {
           } catch (e) { console.error("Supabase serial check failed", e); }
         }
       }
+      if (!isActiveSave()) return false;
       // Preserve the decision chosen in the Final Decision card (e.g. an approved
       // doc stays approved; for a rejected doc the maker sets Approve before saving).
       const saveData = {
@@ -6105,15 +6137,19 @@ function App() {
       if (target.remote && auth) {
         try {
           await updateSnapshotRemote(target.id, newLabel, "", dataJson);
+          if (!isActiveSave()) return false;
           setSynced(true);
           if (!silent) showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
         } catch (e: any) {
+          if (!isActiveSave()) return false;
           return fail(`${t("保存失败", "Save failed")}: ${e.message || e}`);
         }
       } else {
         try {
           await invoke("update_history", { id: target.id, label: newLabel, notes: "", dataJson });
+          if (!isActiveSave()) return false;
         } catch (e: any) {
+          if (!isActiveSave()) return false;
           return fail(`${t("保存失败", "Save failed")}: ${e.message || e}`);
         }
         if (auth) {
@@ -6128,10 +6164,12 @@ function App() {
             } else {
               remoteId = await saveSnapshotRemote(newLabel, "", dataJson);
             }
+            if (!isActiveSave()) return false;
             nextTarget = { id: remoteId, label: newLabel, remote: true };
             setSynced(true);
             if (!silent) showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
           } catch (e) {
+            if (!isActiveSave()) return false;
             console.error("promote local snapshot failed", e);
             if (!silent) showAlert(`${t("快照已保存(本地)", "Snapshot saved (local)")} (${newLabel})`);
           }
@@ -6177,6 +6215,7 @@ function App() {
         if (localExists) return fail(t("该文档编号已存在，无法重复保存", "This document serial already exists, cannot save duplicate"));
       } catch {}
     }
+    if (!isActiveSave()) return false;
     let label = serial || draftLabel(draftNumber);
     if (!serial) {
       // A draft label can be claimed concurrently (another device or a local
@@ -6204,6 +6243,7 @@ function App() {
         data = formRef.current;
       }
     }
+    if (!isActiveSave()) return false;
     const saveData = {
       ...data,
       draft_no: draftNumber,
@@ -6230,15 +6270,18 @@ function App() {
     if (auth) {
       try {
         savedId = await saveSnapshotRemote(label, "", dataJson);
+        if (!isActiveSave()) return false;
         savedRemote = true;
         setSynced(true);
         if (!silent) showAlert(`${t("快照已保存并同步", "Snapshot saved & synced")} (${label})`);
         saved = true;
       } catch (e: any) {
+        if (!isActiveSave()) return false;
         console.error("saveSnapshotRemote failed", e);
         saveError = e?.message || String(e);
         try {
           savedId = await invoke<number>("save_history", { label, notes: "", dataJson });
+          if (!isActiveSave()) return false;
           setSynced(false);
           if (!silent) showAlert(`${t("快照已保存(本地)", "Snapshot saved (local)")} (${label})`);
           saved = true;
@@ -6250,6 +6293,7 @@ function App() {
     } else {
       try {
         savedId = await invoke<number>("save_history", { label, notes: "", dataJson });
+        if (!isActiveSave()) return false;
         if (!silent) showAlert(`${t("快照已保存", "Snapshot saved")} (${label})`);
         saved = true;
       } catch (e: any) {
@@ -6258,6 +6302,7 @@ function App() {
       }
     }
     if (saved) {
+      if (!isActiveSave()) return false;
       // The first save must become the target for subsequent saves. Without
       // this, a serial document refuses to save again ("already exists") and a
       // draft creates a duplicate snapshot every time Save is pressed.
@@ -6278,16 +6323,21 @@ function App() {
       }
       return true;
     }
+    if (!isActiveSave()) return false;
     return fail(`${t("保存失败", "Save failed")}${saveError ? `: ${saveError}` : ""}`);
   };
 
   // Serialize saves so rapid clicks, autosave and window-close can never race
   // into two concurrent new snapshots. Every caller gets the same queue order.
   const saveSnapshot = (opts?: SaveSnapshotOptions): Promise<boolean> => {
+    const requestSeq = snapshotLoadSeqRef.current;
     const run = async (): Promise<boolean> => {
+      // A save queued against an earlier document must not start after the
+      // user has loaded/created another document.
+      if (snapshotLoadSeqRef.current !== requestSeq) return false;
       setSavingOps(n => n + 1);
       try {
-        const ok = await saveSnapshotImpl(opts);
+        const ok = await saveSnapshotImpl(opts, requestSeq);
         if (ok) setSaveRevision(r => r + 1);
         return ok;
       } finally {
@@ -6448,6 +6498,10 @@ function App() {
     // overwrite the document the user actually switched to.
     const loadSeq = ++snapshotLoadSeqRef.current;
     const isActiveLoad = () => loadSeq === snapshotLoadSeqRef.current;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
     // Close the History browser immediately when a document is chosen; the
     // background pool reconciliation and ETA validation can take a few seconds
     // and must not keep the browser visibly open over the loaded document.
@@ -6574,6 +6628,13 @@ function App() {
     const currentTarget = overwriteTargetRef.current;
     if (!currentTarget) return;
     if (Number(currentTarget.id) !== Number(id) || (currentTarget.remote === true) !== remote) return;
+    // Invalidate any queued/in-flight save targeting the trashed snapshot so it
+    // cannot restore that target after detaching.
+    snapshotLoadSeqRef.current += 1;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
     setOverwriteTarget(null);
     setDocStatus("draft");
     void persistSession();
