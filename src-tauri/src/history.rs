@@ -442,6 +442,14 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_pool_pending_claims_order
             ON pool_pending_claims(updated_at);
+        CREATE TABLE IF NOT EXISTS pool_pending_relabels (
+            uuid TEXT PRIMARY KEY,
+            old_label TEXT NOT NULL,
+            new_label TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pool_pending_relabels_order
+            ON pool_pending_relabels(updated_at);
         CREATE TABLE IF NOT EXISTS pool_sync_state (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -1074,6 +1082,136 @@ pub fn ack_pool_claim_label(conn: &Connection, uuid: &str, used_by_label: &str) 
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueuedPoolRelabel {
+    pub uuid: String,
+    pub old_label: String,
+    pub new_label: String,
+}
+
+/// Follow a document rename on its pool claims. Updating the serial of a saved
+/// document must not leave its invoices claimed under the old serial, or every
+/// other view treats the old name as a second document and raises a false
+/// duplicate-payment warning. The guard only touches claims still owned by
+/// `old_label`; `uuids` optionally narrows the update to specific rows.
+pub fn relabel_pool_claims(
+    conn: &Connection,
+    old_label: &str,
+    new_label: &str,
+    uuids: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let old = old_label.trim();
+    let new = new_label.trim();
+    if old.is_empty() || new.is_empty() || old == new {
+        return Ok(Vec::new());
+    }
+    let filter: Option<std::collections::HashSet<String>> = uuids
+        .map(|list| {
+            list.iter()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .collect::<std::collections::HashSet<String>>()
+        })
+        .filter(|set| !set.is_empty());
+    let candidates: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT uuid FROM eta_invoices WHERE status = 'used' AND TRIM(COALESCE(used_by_label, '')) = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![old], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    let matched: Vec<String> = candidates
+        .into_iter()
+        .filter(|u| filter.as_ref().map_or(true, |set| set.contains(u)))
+        .collect();
+    if matched.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = queue_timestamp();
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        for uuid in &matched {
+            conn.execute(
+                "UPDATE eta_invoices SET used_by_label = ?1 WHERE uuid = ?2 AND status = 'used' AND TRIM(COALESCE(used_by_label, '')) = ?3",
+                params![new, uuid, old],
+            )
+            .map_err(|e| e.to_string())?;
+            // Keep the original cloud-side label across repeated renames so a
+            // later sync can follow A -> B -> C without losing the starting
+            // label it has to match in Supabase.
+            conn.execute(
+                "INSERT INTO pool_pending_relabels (uuid, old_label, new_label, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(uuid) DO UPDATE SET
+                    old_label = CASE WHEN pool_pending_relabels.new_label = excluded.old_label
+                                     THEN pool_pending_relabels.old_label ELSE excluded.old_label END,
+                    new_label = excluded.new_label,
+                    updated_at = excluded.updated_at",
+                params![uuid, old, new, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE pool_pending_claims
+                 SET used_by_label = ?1, version = version + 1, updated_at = ?2
+                 WHERE uuid = ?3 AND used_by_label = ?4",
+                params![new, now, uuid, old],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(matched)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn pending_pool_relabels(conn: &Connection, limit: i64) -> Result<Vec<QueuedPoolRelabel>, String> {
+    let limit = limit.max(1).min(2000);
+    let mut stmt = conn
+        .prepare(
+            "SELECT uuid, old_label, new_label FROM pool_pending_relabels
+             ORDER BY updated_at ASC, uuid ASC LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(QueuedPoolRelabel {
+                uuid: r.get(0)?,
+                old_label: r.get(1)?,
+                new_label: r.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Clear a completed relabel only when the queued target still matches; a
+/// newer rename that arrived while the request was in flight stays queued.
+pub fn ack_pool_relabel(conn: &Connection, uuid: &str, new_label: &str) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM pool_pending_relabels WHERE uuid = ?1 AND new_label = ?2",
+        params![uuid.trim(), new_label.trim()],
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn get_pool_sync_cursor(conn: &Connection) -> Result<Option<i64>, String> {
@@ -2099,6 +2237,8 @@ pub fn mark_invoice_available(conn: &Connection, id: i64) -> Result<(), String> 
     if let Some(uuid) = uuid {
         conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM pool_pending_relabels WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -2120,6 +2260,14 @@ pub fn clean_unlabelled_claims(conn: &Connection) -> Result<usize, String> {
          )",
         [],
     ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM pool_pending_relabels
+         WHERE uuid IN (
+             SELECT uuid FROM eta_invoices
+             WHERE status <> 'used' OR TRIM(COALESCE(used_by_label, '')) = ''
+         )",
+        [],
+    ).map_err(|e| e.to_string())?;
     Ok(changed)
 }
 
@@ -2133,6 +2281,8 @@ pub fn delete_from_pool(conn: &Connection, id: i64) -> Result<(), String> {
         conn.execute("DELETE FROM pool_upload_queue WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM pool_pending_relabels WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2154,6 +2304,8 @@ pub fn delete_pool_invoice_by_uuid(conn: &Connection, uuid: &str) -> Result<usiz
         conn.execute("DELETE FROM pool_upload_queue WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM pool_pending_claims WHERE uuid = ?1", params![uuid])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM pool_pending_relabels WHERE uuid = ?1", params![uuid])
             .map_err(|e| e.to_string())?;
         Ok(removed)
     })();
@@ -2752,6 +2904,57 @@ mod pool_supersede_tests {
         assert_eq!(pending_pool_upload_count(&conn).unwrap(), 0);
         assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 0);
         assert!(list_pool_summary(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn relabel_pool_claims_follows_document_renames_and_queues_cloud_sync() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let inv_a = sample("INV-R1", "52345678-1234-1234-1234-123456789012", "Valid");
+        let inv_b = sample("INV-R2", "62345678-1234-1234-1234-123456789012", "Valid");
+        let id_a = match add_to_pool(&conn, &inv_a, "<xml/>", "r1.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        let id_b = match add_to_pool(&conn, &inv_b, "<xml/>", "r2.xml").unwrap() {
+            PoolAddOutcome::Inserted(id) | PoolAddOutcome::Updated(id) => id,
+        };
+        mark_invoices_used(&conn, &[id_a, id_b], 0, "OLD-SERIAL").unwrap();
+        let claim = pending_pool_claims(&conn, 10).unwrap();
+        let old_version = claim.iter().find(|c| c.uuid == inv_a.uuid).unwrap().version;
+
+        // Narrow relabel updates only the requested uuid.
+        let changed = relabel_pool_claims(&conn, "OLD-SERIAL", "NEW-SERIAL", Some(&[inv_a.uuid.clone()])).unwrap();
+        assert_eq!(changed, vec![inv_a.uuid.clone()]);
+        let rows = list_pool_summary(&conn).unwrap();
+        assert_eq!(rows.iter().find(|r| r.uuid == inv_a.uuid).unwrap().used_by_label, "NEW-SERIAL");
+        assert_eq!(rows.iter().find(|r| r.uuid == inv_b.uuid).unwrap().used_by_label, "OLD-SERIAL");
+        let queued = pending_pool_relabels(&conn, 10).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].old_label, "OLD-SERIAL");
+        assert_eq!(queued[0].new_label, "NEW-SERIAL");
+        let updated_claim = pending_pool_claims(&conn, 10).unwrap()
+            .into_iter().find(|c| c.uuid == inv_a.uuid).unwrap();
+        assert_eq!(updated_claim.used_by_label, "NEW-SERIAL");
+        assert_eq!(updated_claim.version, old_version + 1);
+
+        // A second rename keeps the original cloud-side label so sync can follow the chain.
+        let changed = relabel_pool_claims(&conn, "NEW-SERIAL", "FINAL-SERIAL", None).unwrap();
+        assert_eq!(changed, vec![inv_a.uuid.clone()]);
+        let queued = pending_pool_relabels(&conn, 10).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].old_label, "OLD-SERIAL");
+        assert_eq!(queued[0].new_label, "FINAL-SERIAL");
+
+        // Stale ack for an older target must not clear the newer queue entry.
+        assert_eq!(ack_pool_relabel(&conn, &inv_a.uuid, "NEW-SERIAL").unwrap(), 0);
+        assert_eq!(ack_pool_relabel(&conn, &inv_a.uuid, "FINAL-SERIAL").unwrap(), 1);
+        assert!(pending_pool_relabels(&conn, 10).unwrap().is_empty());
+
+        // Unclaiming clears any queued relabel for that row.
+        relabel_pool_claims(&conn, "FINAL-SERIAL", "OTHER-SERIAL", None).unwrap();
+        mark_invoice_available(&conn, id_a).unwrap();
+        assert!(pending_pool_relabels(&conn, 10).unwrap().is_empty());
+        assert_eq!(pending_pool_claims(&conn, 10).unwrap().len(), 1, "row B claim remains queued");
     }
 
     #[test]

@@ -368,6 +368,32 @@ fn mark_pool_invoice_available(state: tauri::State<'_, DbState>, id: i64) -> Res
 }
 
 #[tauri::command]
+fn relabel_pool_claims(
+    state: tauri::State<'_, DbState>,
+    old_label: String,
+    new_label: String,
+    uuids: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::relabel_pool_claims(conn, &old_label, &new_label, uuids.as_deref())
+}
+
+#[tauri::command(async)]
+fn pending_pool_relabels(state: tauri::State<'_, DbState>, limit: i64) -> Result<Vec<history::QueuedPoolRelabel>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::pending_pool_relabels(conn, limit)
+}
+
+#[tauri::command]
+fn ack_pool_relabel(state: tauri::State<'_, DbState>, uuid: String, new_label: String) -> Result<usize, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
+    history::ack_pool_relabel(conn, &uuid, &new_label)
+}
+
+#[tauri::command]
 fn clean_unlabelled_claims(state: tauri::State<'_, DbState>) -> Result<usize, String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     let conn = guard.as_ref().ok_or("DB not initialized".to_string())?;
@@ -900,6 +926,9 @@ pub fn run() {
             mark_pool_invoice_used,
             mark_pool_invoices_used,
             mark_pool_invoice_available,
+            relabel_pool_claims,
+            pending_pool_relabels,
+            ack_pool_relabel,
             clean_unlabelled_claims,
             delete_pool_invoice,
             request_pool_delete,

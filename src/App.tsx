@@ -7,7 +7,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
-import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, claimPoolInvoiceRemoteDetailed, releasePoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listWhtCertImagesMetaRemote, getWhtCertImageRemote, upsertWhtCertImageRemote, deleteWhtCertImageRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
+import { supabase, signIn, signOut, getSession, saveSnapshotRemote, listSnapshotsRemote, listSnapshotSummariesRemote, loadSnapshotRemote, updateSnapshotRemote, changePassword, requestDeleteSnapshot, approveDeleteSnapshot, rejectDeleteSnapshot, trashSnapshotRemote, restoreSnapshotRemote, purgeSnapshotRemote, isTrashedSnapshot, listPoolRemoteByIds, listPoolRemoteMeta, upsertPoolInvoicesRemote, ensureCompactPoolColumns, ensurePoolDeltaSchema, poolRemoteDeltaCursor, listPoolRemoteDelta, countPoolRemote, cleanUnlabelledClaimsRemote, claimPoolInvoiceRemote, claimPoolInvoiceRemoteDetailed, releasePoolInvoiceRemote, markPoolAvailableRemoteIfOwner, markPoolUsedRemoteIfFree, relabelPoolClaimRemote, markPoolInvoiceDeletedRemote, POOL_DELETED_MARKER, deletePoolInvoiceRemote, requestPoolDeleteRemote, setPoolCreditTargetRemote, listWhtCertsRemote, upsertWhtCertRemote, listWhtCertImagesMetaRemote, getWhtCertImageRemote, upsertWhtCertImageRemote, deleteWhtCertImageRemote, listManualSuppliersRemote, upsertManualSupplierRemote, deleteManualSupplierRemote, listDailyEntriesRemoteMeta, listDailyEntriesRemoteByKeys, normalizeDailyEntrySyncRow, upsertDailyEntriesRemote, softDeleteDailyEntriesRemoteByKeys, dailyEntriesSyncToken } from "./supabase";
 import { IconSave, IconHistory, IconExport, IconReport, IconBank, IconTruck, IconUsers, IconLayers, IconUpload, IconExternal, IconChevronRight, IconSettings, IconLedger, IconSearch, IconPanelClose, IconPanelOpen, IconFileDoc, IconList, IconBuilding, IconGlobe, IconPlus, IconScan, IconDownload, IconChevronDown } from "./icons";
 import { checkForUpdate, performUpdate } from "./update";
 
@@ -6033,6 +6033,86 @@ function App() {
     };
   }, [data.doc_serial, overwriteTarget, authUser, saveRevision]);
 
+  // Follow a saved-document rename on its local pool claims and push the same
+  // guarded relabel to Supabase. A queued local relabel survives an offline or
+  // failed cloud update and is retried by the pool sync worker.
+  const relabelPoolClaimsForRename = async (
+    oldLabel: string,
+    newLabel: string,
+    uuids?: string[],
+  ): Promise<string[]> => {
+    const oldOwner = String(oldLabel || "").trim();
+    const newOwner = String(newLabel || "").trim();
+    if (!oldOwner || !newOwner || oldOwner === newOwner) return [];
+    let changed: string[] = [];
+    try {
+      changed = await invoke<string[]>("relabel_pool_claims", {
+        oldLabel: oldOwner,
+        newLabel: newOwner,
+        uuids: uuids && uuids.length > 0 ? uuids : null,
+      });
+    } catch (e) {
+      console.error("relabel_pool_claims failed", e);
+      return [];
+    }
+    if (changed.length === 0) return changed;
+    try {
+      setPoolList(await invoke<any[]>("list_invoice_pool_summary"));
+      setPoolPageNonce((n) => n + 1);
+      markViewLoaded("pool", "pool");
+    } catch {}
+    if (authUserRef.current) {
+      await Promise.all(changed.map(async (uuid) => {
+        try {
+          await relabelPoolClaimRemote(uuid, oldOwner, newOwner);
+          // Any non-error outcome means the cloud row no longer needs this
+          // exact relabel: updated, already on the new label, released, gone,
+          // or owned by a different document that must not be overwritten.
+          await invoke("ack_pool_relabel", { uuid, newLabel: newOwner });
+        } catch (e) {
+          console.warn("relabelPoolClaimRemote failed; queued for sync", uuid, e);
+        }
+      }));
+    }
+    return changed;
+  };
+
+  // A local shadow of a cloud document shares its serial. Renaming only the
+  // active copy used to leave that shadow under the old serial, where it
+  // resurfaced in History as a separate document with the same invoices.
+  const relabelCompanionSnapshots = async (
+    oldLabel: string,
+    newLabel: string,
+    dataJson: string,
+    target: SnapshotTarget,
+  ): Promise<void> => {
+    const oldOwner = String(oldLabel || "").trim();
+    const newOwner = String(newLabel || "").trim();
+    if (!oldOwner || !newOwner || oldOwner === newOwner) return;
+    try {
+      const localRows = await listLocalSnapshotSummaries(oldOwner);
+      for (const h of localRows) {
+        if (String(h.label || "").trim() !== oldOwner) continue;
+        if (!target.remote && Number(h.id) === Number(target.id)) continue;
+        try {
+          await invoke("update_history", { id: h.id, label: newOwner, notes: "", dataJson });
+        } catch (e) { console.warn("relabel local companion snapshot failed", h.id, e); }
+      }
+    } catch {}
+    if (authUserRef.current) {
+      try {
+        const remoteRows = await listSnapshotSummariesRemote(oldOwner);
+        for (const r of remoteRows) {
+          if (String(r.label || "").trim() !== oldOwner) continue;
+          if (target.remote && Number(r.id) === Number(target.id)) continue;
+          try {
+            await updateSnapshotRemote(Number(r.id), newOwner, "", dataJson);
+          } catch (e) { console.warn("relabel remote companion snapshot failed", r.id, e); }
+        }
+      } catch {}
+    }
+  };
+
   const saveSnapshotImpl = async (opts: SaveSnapshotOptions | undefined, sessionSeq: number): Promise<boolean> => {
     // A save belongs to the document session that requested it. Loading,
     // creating or importing another document advances snapshotLoadSeqRef, so
@@ -6137,6 +6217,10 @@ function App() {
       if (target.remote && auth) {
         try {
           await updateSnapshotRemote(target.id, newLabel, "", dataJson);
+          if (newLabel !== target.label) {
+            await relabelCompanionSnapshots(target.label, newLabel, dataJson, target);
+            await relabelPoolClaimsForRename(target.label, newLabel);
+          }
           if (!isActiveSave()) return false;
           setSynced(true);
           if (!silent) showAlert(`${t("已保存并同步", "Saved & synced")} (${newLabel})`);
@@ -6147,6 +6231,10 @@ function App() {
       } else {
         try {
           await invoke("update_history", { id: target.id, label: newLabel, notes: "", dataJson });
+          if (newLabel !== target.label) {
+            await relabelCompanionSnapshots(target.label, newLabel, dataJson, target);
+            await relabelPoolClaimsForRename(target.label, newLabel);
+          }
           if (!isActiveSave()) return false;
         } catch (e: any) {
           if (!isActiveSave()) return false;
@@ -7178,6 +7266,39 @@ function App() {
     }
   };
 
+  // Push claim-label changes queued by a saved-document rename. Runs before
+  // the pull so an offline rename does not get reverted to the old serial.
+  const drainPendingPoolRelabels = async (): Promise<{ ok: boolean; pushed: number; error?: string }> => {
+    if (!authUser || !dbReady) return { ok: true, pushed: 0 };
+    let pushed = 0;
+    try {
+      while (true) {
+        const pending = await invoke<{ uuid: string; old_label: string; new_label: string }[]>(
+          "pending_pool_relabels",
+          { limit: 500 },
+        );
+        if (!pending || pending.length === 0) break;
+        const ackRefs: { uuid: string; newLabel: string }[] = [];
+        for (const r of pending) {
+          try {
+            await relabelPoolClaimRemote(r.uuid, r.old_label, r.new_label);
+            ackRefs.push({ uuid: r.uuid, newLabel: r.new_label });
+            pushed += 1;
+          } catch (e: any) {
+            console.error("pending pool relabel failed", r.uuid, e);
+            return { ok: false, pushed, error: `relabel: ${e?.message || e}` };
+          }
+        }
+        for (const a of ackRefs) await invoke("ack_pool_relabel", a);
+        if (ackRefs.length < pending.length) break;
+      }
+      return { ok: true, pushed };
+    } catch (e: any) {
+      console.error("pending pool relabel drain failed", e);
+      return { ok: false, pushed, error: `relabel: ${e?.message || e}` };
+    }
+  };
+
   // Bidirectional pool sync: pull the cloud pool into local SQLite AND push any
   // local-only invoices up to Supabase. Runs on login/session-restore and when
   // the pool modal opens, so invoices imported on one device (even while logged
@@ -7214,6 +7335,11 @@ function App() {
       // Push locally queued imports/edits first so the metadata pull below sees
       // them as cloud rows instead of treating them as local-only duplicates.
       await drainPoolUploadQueue();
+      const relabelDrain = await drainPendingPoolRelabels();
+      if (!relabelDrain.ok) {
+        info.error = relabelDrain.error || "claim relabel failed";
+        return;
+      }
       const claimDrain = await drainPendingPoolClaims();
       if (!claimDrain.ok) {
         info.error = claimDrain.error || "claim upload failed";
@@ -8589,6 +8715,89 @@ function App() {
     }
   };
 
+  // Heal claims left under a document's old serial after a rename (including
+  // documents renamed before this repair shipped). A used invoice whose owner
+  // label no longer matches any saved document is moved to the one live
+  // document that references the same invoice uuid; ambiguous rows are skipped.
+  const staleClaimRepairInFlightRef = useRef(false);
+  const repairStalePoolClaimLabels = async (docs: any[]): Promise<void> => {
+    if (staleClaimRepairInFlightRef.current || !docs.length) return;
+    staleClaimRepairInFlightRef.current = true;
+    try {
+      let rows: any[] = [];
+      try {
+        rows = await invoke<any[]>("list_invoice_pool_summary");
+      } catch {
+        return;
+      }
+      const used = (rows || []).filter((p: any) =>
+        p && p.status === "used" && String(p.used_by_label || "").trim());
+      if (used.length === 0) return;
+      const liveLabels = new Set<string>();
+      const byUuid = new Map<string, string[]>();
+      const byComposite = new Map<string, string[]>();
+      const addLabel = (map: Map<string, string[]>, key: string, label: string) => {
+        if (!key || !label) return;
+        const list = map.get(key) || [];
+        if (!list.includes(label)) list.push(label);
+        map.set(key, list);
+      };
+      for (const d of docs) {
+        const label = String(d?.label || "").trim();
+        if (!label) continue;
+        liveLabels.add(label);
+        for (const inv of (Array.isArray(d?.invoices) ? d.invoices : [])) {
+          const uuid = String(inv?.uuid || "").trim().toUpperCase();
+          if (uuid) {
+            addLabel(byUuid, `u:${uuid}`, label);
+          } else {
+            const no = String(inv?.no || "").trim();
+            const seller = String(inv?.seller || "").trim();
+            if (no) addLabel(byComposite, `c:${no}||${seller}`, label);
+          }
+        }
+      }
+      const currentSerial = String(formRef.current?.doc_serial || "").trim();
+      if (currentSerial && overwriteTargetRef.current) liveLabels.add(currentSerial);
+      const plans = new Map<string, Map<string, string[]>>();
+      for (const p of used) {
+        const owner = String(p.used_by_label || "").trim();
+        if (!owner || liveLabels.has(owner)) continue;
+        const uuid = String(p.uuid || "").trim();
+        if (!uuid) continue;
+        let labels = byUuid.get(`u:${uuid.toUpperCase()}`) || [];
+        if (labels.length === 0) {
+          const no = String(p.invoice_id || "").trim();
+          const seller = String(p.seller_tax_id || "").trim();
+          labels = byComposite.get(`c:${no}||${seller}`) || [];
+        }
+        const unique = Array.from(new Set(labels.map((l) => l.trim()).filter(Boolean)));
+        if (unique.length !== 1) continue;
+        const target = unique[0];
+        if (!target || target === owner) continue;
+        let byTarget = plans.get(owner);
+        if (!byTarget) {
+          byTarget = new Map<string, string[]>();
+          plans.set(owner, byTarget);
+        }
+        const uuids = byTarget.get(target) || [];
+        uuids.push(uuid);
+        byTarget.set(target, uuids);
+      }
+      for (const [oldLabel, byTarget] of plans) {
+        for (const [newLabel, uuids] of byTarget) {
+          try {
+            await relabelPoolClaimsForRename(oldLabel, newLabel, uuids);
+          } catch (e) {
+            console.error("stale pool claim repair failed", oldLabel, newLabel, e);
+          }
+        }
+      }
+    } finally {
+      staleClaimRepairInFlightRef.current = false;
+    }
+  };
+
   // Index of every saved document (local + cloud, deduped on the serial) with
   // the invoices it references. Used for the remainder picker and for warning
   // when an invoice is attached to more than one document (double-pay risk).
@@ -8624,6 +8833,7 @@ function App() {
         });
       }
       setSavedDocsIndex(merged);
+      void repairStalePoolClaimLabels(merged);
     } catch {}
   }, [authUser]);
   useEffect(() => {

@@ -957,6 +957,47 @@ export async function markPoolUsedRemoteIfFree(uuid: string, usedByLabel: string
   return (await claimPoolInvoiceRemote(uuid, usedByLabel)) !== "conflict";
 }
 
+export type PoolRelabelOutcome = "relabeled" | "already" | "missing" | "available" | "other_owner";
+
+/**
+ * Follow a saved-document rename on the cloud claim. Only the row still owned
+ * by `oldLabel` is updated; another document's claim is never overwritten.
+ */
+export async function relabelPoolClaimRemote(
+  uuid: string,
+  oldLabel: string,
+  newLabel: string,
+): Promise<PoolRelabelOutcome> {
+  const session = await getSession();
+  if (!session) throw new Error("Not authenticated");
+  const id = String(uuid || "").trim();
+  const oldOwner = String(oldLabel || "").trim();
+  const newOwner = String(newLabel || "").trim();
+  if (!id || !newOwner) return "missing";
+  if (!oldOwner || oldOwner === newOwner) return "already";
+  const { data, error } = await supabase
+    .from("pool_invoices")
+    .update({ used_by_label: newOwner })
+    .eq("uuid", id)
+    .eq("status", "used")
+    .eq("used_by_label", oldOwner)
+    .select("uuid");
+  if (error) throw error;
+  if ((data?.length ?? 0) > 0) return "relabeled";
+  const { data: row, error: readError } = await supabase
+    .from("pool_invoices")
+    .select("uuid, status, used_by_label")
+    .eq("uuid", id)
+    .maybeSingle();
+  if (readError) throw readError;
+  if (!row) return "missing";
+  const status = String(row.status || "available");
+  const owner = String(row.used_by_label || "").trim();
+  if (status === "available") return "available";
+  if (status === "used" && owner === newOwner) return "already";
+  return "other_owner";
+}
+
 /** Clear meaningless "used with no serial" claims across the cloud in one pass. */
 export async function cleanUnlabelledClaimsRemote(): Promise<number> {
   const session = await getSession();
